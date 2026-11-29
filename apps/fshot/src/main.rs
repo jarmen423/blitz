@@ -2210,6 +2210,19 @@ mod tests {
         let got: Vec<(&str, f32)> = lines.iter().map(|(id, _, _, _)| (*id, size_of(&document, id).1)).collect();
         let chrome: Vec<(&str, f32)> = lines.iter().map(|(id, _, _, h)| (*id, *h)).collect();
         assert_eq!(got, chrome);
+
+        // A page that does not ask for Chrome's generic fonts keeps fontconfig's whole sorted list for a generic family:
+        // `monospace` is Noto Mono, which lacks U+2011 (NON-BREAKING HYPHEN), and Noto Sans Mono after it in the list
+        // draws it as wide as Chrome's monospace font (Liberation Mono) does. As the fallback's, it was a proportional
+        // hyphen (briancaffey/hermes-otel's `hermes‑otel` in "IBM Plex Mono", monospace: a narrower, shifted line).
+        let mut fonts = blitz_dom::BaseDocument::default_font_context_with_chrome_generics(false);
+        if fonts.collection.family_id("Noto Mono").is_some() && fonts.collection.family_id("Noto Sans Mono").is_some() {
+            let html = "<!doctype html><html lang=\"en\"><head><meta charset=\"UTF-8\"><style>body{margin:0} \
+                        #m{font-family:monospace;font-size:40px;white-space:pre;display:inline-block}</style></head>\
+                        <body><div id=\"m\">a\u{2011}b</div></body></html>";
+            let document = load_html(html, "file:///fshot-w4-monospace-test.html".into(), "a test's page", 400, 100, None).document;
+            assert_eq!(size_of(&document, "m").0, 72.0, "three monospace advances of 0.6 em at 40px");
+        }
     }
 
     /// B4: where a sticky box's two insets of an axis cannot both hold, the start one (`top`, `left`) has the

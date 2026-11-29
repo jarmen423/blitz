@@ -142,9 +142,6 @@ impl Collection {
 
     /// Returns an iterator over the family identifiers for the given
     /// generic family.
-    ///
-    /// known-future (wave 4): where the system's fallback is Chrome's ([`Query::has_system_fallback`]), the system
-    /// gives a generic family one family, its first choice for it (what it sorts after that is the fallback's).
     pub fn generic_families(
         &mut self,
         family: GenericFamily,
@@ -390,24 +387,18 @@ impl Inner {
         self.sync_shared();
         // (known-future, outside round 5: a generic family made exclusive takes no system family after its own)
         let exclusive = self.data.generic_families.is_exclusive(family);
-        // (known-future, wave 4: where the system's fallback is Chrome's, its generic family is one font, fontconfig's
-        // first choice for it, as Chrome's generic family is one font: the families fontconfig sorts after it are not
-        // part of it but the fallback's, which looks through them by the hint characters of what is left undrawn and
-        // the text's locale, not each character on its own (`Query::system_fallback_font`). As part of the generic
-        // family, Noto Traditional Nushu drew 一 and Noto Sans Mongolian 、 in Chinese text that Chrome draws all as
-        // .notdef boxes on a system with no CJK font.)
-        let one_system_family = self.has_system_char_fallback();
+        // (known-future, wave 4: the system's generic family stays fontconfig's whole sorted list here, also where the
+        // fallback is Chrome's. A page that does not ask for Chrome's generic fonts gets fontconfig's instead (Noto Mono
+        // for monospace, not Chrome's Liberation Mono), and the families sorted after the first stand in for what
+        // Chrome's generic font has and fontconfig's first lacks: cut to its first family, U+2011 in "IBM Plex Mono",
+        // monospace was drawn by the fallback in a proportional font, not in a monospace one as by Chrome.)
         GenericFamilies {
             ours: self.data.generic_families.get(family).iter().copied(),
-            system: self.system.as_ref().filter(|_| !exclusive).map(|sys| {
-                let families = sys.generic_families.get(family);
-                let families = if one_system_family {
-                    &families[..families.len().min(1)]
-                } else {
-                    families
-                };
-                families.iter().copied()
-            }),
+            system: self
+                .system
+                .as_ref()
+                .filter(|_| !exclusive)
+                .map(|sys| sys.generic_families.get(family).iter().copied()),
         }
     }
 
