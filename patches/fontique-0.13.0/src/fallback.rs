@@ -291,3 +291,143 @@ fn canonical_locale(script: Script, locale: Option<&Language>) -> Option<(bool, 
         Some(Language::parse(token).expect("valid canonical locale")),
     ))
 }
+
+/// known-future (wave 4): a character of what a run's fonts left undrawn, as Chrome's system font fallback on Linux
+/// sees it (see [`chrome_fallback_fonts`]).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct FallbackHint {
+    /// The character.
+    pub ch: char,
+    /// Whether a font must have it to draw its cluster (a character that does not contribute to shaping, such as a
+    /// variation selector, need not).
+    pub shaping: bool,
+    /// Its script is neither Common nor Inherited (Blink's `!unicode::IsCommonOrInheritedScript`): Blink collects the
+    /// hint characters up to and with the first such one.
+    pub definite: bool,
+    /// It has a likely script (Blink's `unicode::HasLikelyScript`): a script other than Common, Inherited and
+    /// Unknown, where a Common or Inherited character takes the script of its Unicode block for a few blocks.
+    pub likely: bool,
+}
+
+impl FallbackHint {
+    /// The hint character `ch`, whose Unicode Script property is `script` (an ISO 15924 tag: `Zyyy` for Common, `Zinh`
+    /// for Inherited, `Zzzz` for Unknown).
+    pub fn new(ch: char, script: Script, shaping: bool) -> Self {
+        let common_or_inherited =
+            script == Script::from_bytes(*b"Zyyy") || script == Script::from_bytes(*b"Zinh");
+        let likely = if common_or_inherited {
+            // Blink's GetScriptBasedOnUnicodeBlock: the blocks whose Common and Inherited characters it gives a script
+            matches!(
+                ch as u32,
+                // CJK Symbols and Punctuation (Han), Hiragana, Katakana
+                0x3000..=0x30FF
+                    // Arabic (Blink counts the Arabic supplement and extensions only with its Nastaliq feature)
+                    | 0x0600..=0x06FF
+                    // Thai, Greek and Coptic, Devanagari, Armenian, Georgian, Kannada, Gothic
+                    | 0x0E00..=0x0E7F
+                    | 0x0370..=0x03FF
+                    | 0x0900..=0x097F
+                    | 0x0530..=0x058F
+                    | 0x10A0..=0x10FF
+                    | 0x0C80..=0x0CFF
+                    | 0x10330..=0x1034F
+            )
+        } else {
+            script != Script::from_bytes(*b"Zzzz")
+        };
+        Self {
+            ch,
+            shaping,
+            definite: !common_or_inherited,
+            likely,
+        }
+    }
+}
+
+/// known-future (wave 4): the fonts Chrome on Linux falls back to for a run of text, for the characters none of the
+/// fonts its `font-family` names has, in the order it finds them; and whether it gave up with some still undrawn.
+///
+/// Chrome (Blink's `HarfBuzzShaper`, with one `FontFallbackIterator` for a run of one font, script and emoji-ness) does
+/// not ask the system about each character it has no font for. It takes a *hint*: what is left undrawn, in order, up to
+/// and with the first character whose script is not Common or Inherited (`CollectFallbackHintChars`); of these, the
+/// first after the first that has a likely script, else the first (`ChooseHintIndex`, [`chrome_hint_index`]). It asks
+/// the system for a font for that one character (`FontCache::PlatformFallbackFontForCharacter`:
+/// `gfx::GetFallbackFontForChar`, fontconfig's first font for the locale that has it); the font draws all that is left
+/// that it has, wherever it is in the run; and the next hint is taken from what is still left. Chrome gives up at the
+/// first hint it finds no font for, or that it asked about before, or whose font it had before
+/// (`UniqueSystemFontForHintList`, `UniqueOrNext`); what is left is then drawn in its last-resort font where that has
+/// the character, else as the `.notdef` glyph of the first font. It looks for no font for a private-use character or a
+/// noncharacter (`FontCache::FallbackFontForCharacter`).
+///
+/// So with no CJK font on the system, a run of Chinese text such as `同一个面板` is all `.notdef` boxes: its hint `同`
+/// has no font, though one font has `一` (Noto Traditional Nushu) and one `、` (Noto Sans Mongolian). Where the hint is
+/// `一` (`一个`), Chrome does draw it in Nushu.
+///
+/// `holes` are the clusters of the run no font of its `font-family` draws, in order, each its characters. `find` is the
+/// system's font for a character (with what `has` needs to say which characters the font has), `None` for none.
+pub fn chrome_fallback_fonts<F: Copy + PartialEq, D>(
+    holes: &[&[FallbackHint]],
+    mut find: impl FnMut(char) -> Option<(F, D)>,
+    has: impl Fn(&D, char) -> bool,
+) -> (SmallVec<[F; 2]>, bool) {
+    let mut drawn: SmallVec<[bool; 16]> = holes.iter().map(|_| false).collect();
+    let mut fonts: SmallVec<[F; 2]> = SmallVec::new();
+    let mut asked: SmallVec<[char; 4]> = SmallVec::new();
+    let mut hints: SmallVec<[FallbackHint; 8]> = SmallVec::new();
+    loop {
+        // HarfBuzzShaper::CollectFallbackHintChars
+        hints.clear();
+        'collect: for (hole, chars) in holes.iter().enumerate() {
+            if drawn[hole] {
+                continue;
+            }
+            for hint in chars.iter() {
+                hints.push(*hint);
+                if hint.definite {
+                    break 'collect;
+                }
+            }
+        }
+        if hints.is_empty() {
+            return (fonts, false);
+        }
+        let hint = hints[chrome_hint_index(&hints)].ch;
+        if asked.contains(&hint) || is_private_use_or_noncharacter(hint) {
+            return (fonts, true);
+        }
+        asked.push(hint);
+        let Some((font, data)) = find(hint) else {
+            return (fonts, true);
+        };
+        if fonts.contains(&font) {
+            return (fonts, true);
+        }
+        fonts.push(font);
+        for (hole, chars) in holes.iter().enumerate() {
+            if !drawn[hole] && chars.iter().all(|c| !c.shaping || has(&data, c.ch)) {
+                drawn[hole] = true;
+            }
+        }
+    }
+}
+
+/// known-future (wave 4): Blink's `FontFallbackIterator::ChooseHintIndex`: which of the hint characters Chrome asks the
+/// system about (see [`chrome_fallback_fonts`]).
+pub fn chrome_hint_index(hints: &[FallbackHint]) -> usize {
+    if hints.len() <= 1 {
+        return 0;
+    }
+    hints
+        .iter()
+        .skip(1)
+        .position(|hint| hint.likely)
+        .map_or(0, |i| i + 1)
+}
+
+fn is_private_use_or_noncharacter(ch: char) -> bool {
+    let c = ch as u32;
+    matches!(
+        c,
+        0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD | 0xFDD0..=0xFDEF
+    ) || c & 0xFFFE == 0xFFFE
+}

@@ -281,6 +281,36 @@ fn shape_segment(
 
     let char_cluster = &mut scx.char_cluster;
 
+    // known-future (wave 4): show the selector the segment's clusters first, when it asks to see them (see
+    // `FontSelector::wants_plan`): the same clusters, in the same order, as `select_font` is asked about below.
+    if select_font.wants_plan() {
+        let mut chars = segment_text
+            .chars()
+            .zip(segment_char_info)
+            .zip(segment_char_style_indices)
+            .map(|((ch, &info), &style_index)| (ch, info, style_index));
+        let mut byte_end = text_range.start;
+        let mut char_end = char_range.start;
+        for grapheme_length in segment_char_info
+            .chunk_by(|_, info| !info.is_grapheme_start())
+            .map(<[_]>::len)
+        {
+            let char_start = char_end;
+            char_cluster.fill(chars.by_ref().take(grapheme_length), &mut byte_end);
+            char_end += grapheme_length;
+            if char_info[char_start].is_inline_object() {
+                continue;
+            }
+            select_font.plan_cluster(
+                segment,
+                options,
+                char_cluster,
+                &char_info[char_start..char_end],
+            );
+        }
+        select_font.end_plan(segment, options);
+    }
+
     // Shaping inputs that are constant over the segment.
     let direction = if segment.bidi_level.is_rtl() {
         harfrust::Direction::RightToLeft
@@ -513,4 +543,30 @@ pub trait FontSelector {
         options: &ShapeOptions<'_>,
         cluster: &mut CharCluster,
     ) -> Option<FontInstanceRef<'_>>;
+
+    /// known-future (wave 4): whether the selector is to be shown each segment's character clusters before
+    /// [`Self::select_font`] is asked about any of them: [`Self::plan_cluster`] for each (in order, inline objects
+    /// left out), then [`Self::end_plan`]. For a choice of font that depends on the clusters after the one asked about
+    /// too, as Chrome's system font fallback does (Blink picks a fallback font by a hint character of all that a run's
+    /// fonts left undrawn). `false` (the default): no such pass.
+    fn wants_plan(&self) -> bool {
+        false
+    }
+
+    /// known-future (wave 4): see [`Self::wants_plan`]. `infos` are the analysis of the cluster's characters, one each,
+    /// in the order of [`CharCluster::chars`].
+    fn plan_cluster(
+        &mut self,
+        segment: &Segment,
+        options: &ShapeOptions<'_>,
+        cluster: &mut CharCluster,
+        infos: &[CharInfo],
+    ) {
+        let _ = (segment, options, cluster, infos);
+    }
+
+    /// known-future (wave 4): see [`Self::wants_plan`]; called after the last [`Self::plan_cluster`] of a segment.
+    fn end_plan(&mut self, segment: &Segment, options: &ShapeOptions<'_>) {
+        let _ = (segment, options);
+    }
 }

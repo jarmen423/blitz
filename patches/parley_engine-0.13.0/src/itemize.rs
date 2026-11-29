@@ -238,7 +238,7 @@ fn real_script(script: IcuScript) -> bool {
 
 /// Convert an ICU script into a [`Script`].
 #[inline]
-fn icu_script_to_parlance_script(script: IcuScript) -> Script {
+pub(crate) fn icu_script_to_parlance_script(script: IcuScript) -> Script {
     static SHORT_NAMES: icu_properties::PropertyNamesShortBorrowed<'static, IcuScript> =
         icu_properties::PropertyNamesShort::new();
 

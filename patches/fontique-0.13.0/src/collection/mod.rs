@@ -142,6 +142,9 @@ impl Collection {
 
     /// Returns an iterator over the family identifiers for the given
     /// generic family.
+    ///
+    /// known-future (wave 4): where the system's fallback is Chrome's ([`Query::has_system_fallback`]), the system
+    /// gives a generic family one family, its first choice for it (what it sorts after that is the fallback's).
     pub fn generic_families(
         &mut self,
         family: GenericFamily,
@@ -387,13 +390,24 @@ impl Inner {
         self.sync_shared();
         // (known-future, outside round 5: a generic family made exclusive takes no system family after its own)
         let exclusive = self.data.generic_families.is_exclusive(family);
+        // (known-future, wave 4: where the system's fallback is Chrome's, its generic family is one font, fontconfig's
+        // first choice for it, as Chrome's generic family is one font: the families fontconfig sorts after it are not
+        // part of it but the fallback's, which looks through them by the hint characters of what is left undrawn and
+        // the text's locale, not each character on its own (`Query::system_fallback_font`). As part of the generic
+        // family, Noto Traditional Nushu drew 一 and Noto Sans Mongolian 、 in Chinese text that Chrome draws all as
+        // .notdef boxes on a system with no CJK font.)
+        let one_system_family = self.has_system_char_fallback();
         GenericFamilies {
             ours: self.data.generic_families.get(family).iter().copied(),
-            system: self
-                .system
-                .as_ref()
-                .filter(|_| !exclusive)
-                .map(|sys| sys.generic_families.get(family).iter().copied()),
+            system: self.system.as_ref().filter(|_| !exclusive).map(|sys| {
+                let families = sys.generic_families.get(family);
+                let families = if one_system_family {
+                    &families[..families.len().min(1)]
+                } else {
+                    families
+                };
+                families.iter().copied()
+            }),
         }
     }
 
@@ -433,6 +447,61 @@ impl Inner {
             .as_ref()
             .map(|sys| sys.generic_families.get(GenericFamily::SansSerif).to_vec())
             .unwrap_or_default()
+    }
+
+    /// known-future (wave 4): see [`Query::system_fallback_font`]
+    #[cfg(all(
+        feature = "system",
+        any(target_os = "linux", target_os = "freebsd"),
+        not(target_env = "ohos")
+    ))]
+    pub fn system_char_fallback(&mut self, ch: char, locale: &str) -> Option<(FamilyId, usize)> {
+        let found = self
+            .system
+            .as_ref()?
+            .fonts
+            .lock()
+            .unwrap()
+            .char_fallback(ch, locale);
+        let (id, source, index) = found?;
+        let family = self.family(id)?;
+        // the very font Chrome draws with (its family's face for the text's weight and style may be another)
+        let at = family
+            .fonts()
+            .iter()
+            .position(|font| font.source().id() == source && font.index() == index)
+            .unwrap_or_else(|| family.default_font_index());
+        Some((id, at))
+    }
+
+    /// known-future (wave 4): see [`Query::system_fallback_font`]
+    #[cfg(not(all(
+        feature = "system",
+        any(target_os = "linux", target_os = "freebsd"),
+        not(target_env = "ohos")
+    )))]
+    pub fn system_char_fallback(&mut self, _ch: char, _locale: &str) -> Option<(FamilyId, usize)> {
+        None
+    }
+
+    /// known-future (wave 4): see [`Query::has_system_fallback`]
+    pub fn has_system_char_fallback(&self) -> bool {
+        cfg!(all(
+            feature = "system",
+            any(target_os = "linux", target_os = "freebsd"),
+            not(target_env = "ohos")
+        )) && self.system.is_some()
+    }
+
+    /// known-future (wave 4): the system's own first family for a generic family (fontconfig's choice for it), whether
+    /// or not the collection replaced the generic family's families
+    pub fn system_generic_first(&self, generic: GenericFamily) -> Option<FamilyId> {
+        self.system
+            .as_ref()?
+            .generic_families
+            .get(generic)
+            .first()
+            .copied()
     }
 
     /// known-future (outside round 5): see Collection::set_generic_families_exclusive

@@ -2156,6 +2156,62 @@ mod tests {
         }
     }
 
+    /// W4 (fontconfig fallback): text that no font of its `font-family` has is drawn as Chrome on Linux draws it, with
+    /// the system font found for a *hint* character of each run (Blink's FontFallbackIterator), not character by
+    /// character. On the reference machine (fonts-noto-core and Liberation, no CJK font) Chrome 152 draws `同一个面板`
+    /// and `设备、查看` all as .notdef boxes of its sans-serif font, lines as tall as `abc` (34px at 30px), though Noto
+    /// Traditional Nushu has 一 (drawn in it, its taller ascent made the line 39px: ZSeven-W/dsh-ios f1400's chapter
+    /// card grew over the rule under it) and Noto Sans Mongolian has 、 (1.75 em of ascent and descent: 53px, f0200).
+    /// Where the hint is 一 (`一个面板`) Chrome does draw it in Nushu, and a lone 、 in Mongolian; Arabic is Noto Kufi
+    /// Arabic, Thai Noto Sans Thai (fontconfig's order for the locale). The heights are Chrome's on that machine (the
+    /// fonts named are what CDP's getPlatformFontsForNode reports); on a machine with other fonts the test checks
+    /// nothing, and says so.
+    #[test]
+    fn a_run_no_font_of_its_family_has_falls_back_by_its_hint_character_as_chrome_on_linux() {
+        let _one_at_a_time = page_tests();
+        let mut fonts = blitz_dom::BaseDocument::default_font_context_with_chrome_generics(true);
+        let mut has = |name: &str| fonts.collection.family_id(name).is_some();
+        let reference = ["Liberation Sans", "Noto Traditional Nushu", "Noto Sans Mongolian", "Noto Kufi Arabic", "Noto Sans Thai"]
+            .iter()
+            .all(|name| has(name))
+            && !["Noto Sans CJK SC", "Noto Sans CJK JP", "Noto Sans SC", "WenQuanYi Zen Hei", "Droid Sans Fallback", "AR PL UMing CN"]
+                .iter()
+                .any(|name| has(name));
+        if !reference {
+            eprintln!("skipped: this machine's fonts are not the reference machine's (Liberation, fonts-noto-core, no CJK font)");
+            return;
+        }
+        // (id, lang, text, Chrome's line height)
+        let lines = [
+            ("latin", "en", "abc", 34.0),
+            ("f1400", "zh-CN", "同一个面板", 34.0),
+            ("f1400_name", "zh-CN", "同一个面板，看见 iPhone", 34.0),
+            ("f0200", "zh-CN", "设备、查看", 34.0),
+            ("mixed", "en", "iPhone 同一个 x", 34.0),
+            ("kana", "ja", "こんにちは、世界", 34.0),
+            ("yi_hint", "zh-CN", "一个面板", 39.0),
+            ("yi_alone", "zh-CN", "一", 39.0),
+            ("comma_alone", "zh-CN", "、", 53.0),
+            ("comma_yi", "zh-CN", "、一", 53.0),
+            ("symbol_yi", "zh-CN", "⌘一", 51.0),
+            ("comma_latin", "en", "abc、def", 53.0),
+            ("emoji", "en", "a😀b✨c", 35.0),
+            ("arabic", "ar", "مرحبا بالعالم", 56.0),
+            ("thai", "en", "สวัสดี", 46.0),
+        ];
+        let body: String = lines.iter().map(|(id, lang, text, _)| format!("<div id=\"{id}\" lang=\"{lang}\">{text}</div>")).collect();
+        let html = format!(
+            "<!doctype html><html><head><meta charset=\"UTF-8\"><meta name=\"fshot-generics\" content=\"chrome\">\
+             <style>body{{margin:0}} div{{font-family:sans-serif;font-size:30px;line-height:normal;white-space:pre}}</style>\
+             </head><body>{body}</body></html>"
+        );
+        let generics = Some(blitz_dom::BaseDocument::default_font_context_with_chrome_generics(true));
+        let document = load_html(&html, "file:///fshot-w4-fallback-test.html".into(), "a test's page", 800, 900, generics).document;
+        let got: Vec<(&str, f32)> = lines.iter().map(|(id, _, _, _)| (*id, size_of(&document, id).1)).collect();
+        let chrome: Vec<(&str, f32)> = lines.iter().map(|(id, _, _, h)| (*id, *h)).collect();
+        assert_eq!(got, chrome);
+    }
+
     /// B4: where a sticky box's two insets of an axis cannot both hold, the start one (`top`, `left`) has the
     /// last word: it is applied to the box as the end one left it.
     #[test]

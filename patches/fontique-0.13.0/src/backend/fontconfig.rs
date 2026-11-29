@@ -1,6 +1,11 @@
 // Copyright 2025 the Parley Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+use alloc::{
+    borrow::ToOwned,
+    string::String,
+    vec::Vec,
+};
 use core::{
     ffi::{CStr, c_char},
     marker::PhantomData,
@@ -20,16 +25,20 @@ use fontconfig_sys::{
     FcChar8, FcCharSet, FcConfig, FcFontSet, FcLangSet, FcMatchKind, FcMatchPattern, FcPattern,
     FcResult, FcResultMatch, FcResultNoId, FcResultNoMatch, FcResultOutOfMemory,
     FcResultTypeMismatch, FcSetSystem,
-    constants::{FC_CHARSET, FC_FAMILY, FC_FILE, FC_INDEX, FC_LANG, FC_SLANT, FC_WEIGHT, FC_WIDTH},
+    constants::{
+        FC_CHARSET, FC_FAMILY, FC_FILE, FC_FONTFORMAT, FC_INDEX, FC_LANG, FC_SCALABLE, FC_SLANT,
+        FC_WEIGHT, FC_WIDTH,
+    },
     ffi_dispatch,
 };
 #[cfg(not(feature = "fontconfig-dlopen"))]
 use fontconfig_sys::{
-    FcCharSetAddChar, FcCharSetCopy, FcCharSetCreate, FcCharSetDestroy, FcConfigBuildFonts,
-    FcConfigDestroy, FcConfigGetFonts, FcConfigReference, FcConfigSubstitute, FcFontMatch,
-    FcFontRenderPrepare, FcFontSetDestroy, FcFontSort, FcInitLoadConfig, FcLangSetAdd,
-    FcLangSetCopy, FcLangSetCreate, FcLangSetDestroy, FcNameUnparse, FcPatternAddCharSet,
-    FcPatternAddLangSet, FcPatternAddString, FcPatternCreate, FcPatternDestroy,
+    FcCharSetAddChar, FcCharSetCopy, FcCharSetCreate, FcCharSetDestroy, FcCharSetHasChar,
+    FcConfigBuildFonts, FcConfigDestroy, FcConfigGetFonts, FcConfigReference, FcConfigSubstitute,
+    FcDefaultSubstitute, FcFontMatch, FcFontRenderPrepare, FcFontSetDestroy, FcFontSort,
+    FcInitLoadConfig, FcLangSetAdd, FcLangSetCopy, FcLangSetCreate, FcLangSetDestroy,
+    FcNameUnparse, FcPatternAddBool, FcPatternAddCharSet, FcPatternAddLangSet, FcPatternAddString,
+    FcPatternCreate, FcPatternDel, FcPatternDestroy, FcPatternGetBool, FcPatternGetCharSet,
     FcPatternGetInteger, FcPatternGetString, FcPatternReference, FcStrFree,
 };
 
@@ -38,7 +47,7 @@ use smallvec::SmallVec;
 
 use crate::{
     FallbackKey, FamilyId, FamilyInfo, FontInfo, FontStyle, FontWeight, FontWidth,
-    FromFontconfig as _, GenericFamily, Script, ScriptExt,
+    FromFontconfig as _, GenericFamily, Script, ScriptExt, SourceId,
     family_name::{FamilyName, FamilyNameMap},
     generic::GenericFamilyMap,
     source::SourcePathMap,
@@ -191,6 +200,92 @@ impl Pattern {
             return Err(MatchErr::from_raw(result));
         }
         Ok(dest)
+    }
+
+    fn add_bool(&mut self, object: &CStr, b: bool) -> bool {
+        unsafe {
+            ffi_dispatch!(
+                feature = "fontconfig-dlopen",
+                LIB,
+                FcPatternAddBool,
+                self.inner.as_ptr(),
+                object.as_ptr(),
+                b as i32
+            ) != 0
+        }
+    }
+
+    fn get_bool(&self, object: &CStr, n: u32) -> MatchResult<bool> {
+        let mut dest = 0;
+        let result = unsafe {
+            ffi_dispatch!(
+                feature = "fontconfig-dlopen",
+                LIB,
+                FcPatternGetBool,
+                self.inner.as_ptr(),
+                object.as_ptr(),
+                n.try_into().map_err(|_| MatchErr::Other)?,
+                &raw mut dest
+            )
+        };
+        if result != FcResultMatch {
+            return Err(MatchErr::from_raw(result));
+        }
+        Ok(dest != 0)
+    }
+
+    /// The character set the pattern holds (a reference of our own to it).
+    fn get_charset(&self, object: &CStr, n: u32) -> MatchResult<CharSet> {
+        let mut dest: *mut FcCharSet = std::ptr::null_mut();
+        let result = unsafe {
+            ffi_dispatch!(
+                feature = "fontconfig-dlopen",
+                LIB,
+                FcPatternGetCharSet,
+                self.inner.as_ptr(),
+                object.as_ptr(),
+                n.try_into().map_err(|_| MatchErr::Other)?,
+                &raw mut dest
+            )
+        };
+        if result != FcResultMatch {
+            return Err(MatchErr::from_raw(result));
+        }
+        // The pattern owns `dest`: take a reference of our own.
+        let copy = unsafe {
+            ffi_dispatch!(
+                feature = "fontconfig-dlopen",
+                LIB,
+                FcCharSetCopy,
+                NonNull::new(dest).ok_or(MatchErr::Other)?.as_ptr()
+            )
+        };
+        Ok(CharSet {
+            inner: NonNull::new(copy).ok_or(MatchErr::Other)?,
+        })
+    }
+
+    fn del(&mut self, object: &CStr) -> bool {
+        unsafe {
+            ffi_dispatch!(
+                feature = "fontconfig-dlopen",
+                LIB,
+                FcPatternDel,
+                self.inner.as_ptr(),
+                object.as_ptr()
+            ) != 0
+        }
+    }
+
+    fn default_substitute(&mut self) {
+        unsafe {
+            ffi_dispatch!(
+                feature = "fontconfig-dlopen",
+                LIB,
+                FcDefaultSubstitute,
+                self.inner.as_ptr()
+            );
+        }
     }
 }
 
@@ -402,6 +497,18 @@ impl CharSet {
             ) != 0
         }
     }
+
+    fn has(&self, c: char) -> bool {
+        unsafe {
+            ffi_dispatch!(
+                feature = "fontconfig-dlopen",
+                LIB,
+                FcCharSetHasChar,
+                self.inner.as_ptr(),
+                c as u32
+            ) != 0
+        }
+    }
 }
 
 impl Drop for CharSet {
@@ -587,6 +694,17 @@ impl ScriptCharSetMap {
     }
 }
 
+/// known-future (wave 4): a font Chrome may fall back to for a character (see [`SystemFonts::char_fallback`]).
+struct CharFallbackFont {
+    /// The family, by the font's first family name; `None` for a name fontique does not know.
+    family: Option<FamilyId>,
+    /// The font file, and the font's index in it.
+    source: SourceId,
+    index: u32,
+    /// The characters fontconfig says the font has.
+    charset: CharSet,
+}
+
 /// Raw access to the collection of local system fonts.
 #[derive(Default)]
 pub(crate) struct SystemFonts {
@@ -596,6 +714,10 @@ pub(crate) struct SystemFonts {
     family_map: HashMap<FamilyId, Option<FamilyInfo>>,
     config: Option<Config>,
     script_charsets: ScriptCharSetMap,
+    /// known-future (wave 4): by locale, the fonts in the order Chrome looks through them for a character
+    char_fallback_fonts: HashMap<String, Vec<CharFallbackFont>>,
+    /// known-future (wave 4): by locale and character, what [`Self::char_fallback`] found
+    char_fallback_found: HashMap<(String, char), Option<(FamilyId, SourceId, u32)>>,
 }
 
 unsafe impl Send for SystemFonts {}
@@ -723,7 +845,104 @@ impl SystemFonts {
             family_map: HashMap::default(),
             config: Some(config),
             script_charsets: ScriptCharSetMap::default(),
+            char_fallback_fonts: HashMap::default(),
+            char_fallback_found: HashMap::default(),
         }
+    }
+
+    /// known-future (wave 4): the font Chrome falls back to on Linux for a character that none of the fonts a run's
+    /// `font-family` names has (Blink's `FontCache::PlatformFallbackFontForCharacter` asks
+    /// `gfx::GetFallbackFontForChar`, ui/gfx/font_fallback_linux.cc): every font fontconfig sorts for the locale (a
+    /// pattern of `FC_LANG` = `locale` and `FC_SCALABLE`, substituted as fontconfig's configuration and defaults say,
+    /// `FcFontSort` untrimmed), in that order, the first that is scalable, TrueType or CFF, readable, and whose
+    /// `FC_CHARSET` holds `ch`. `None` when no font has the character. An empty `locale` sorts with no language.
+    ///
+    /// The family (by the font's first name), and the font file and index in it: Chrome draws with that very font (a
+    /// family's regular face, as the sort puts it first, faked bold when bold is asked), not with the face of the family
+    /// that best matches the text's weight and style.
+    ///
+    /// This is a fallback per character, not per script: what Chrome asks it about, and when it stops asking, is the
+    /// caller's to do (parley's `FontSelector`, after Blink's `FontFallbackIterator`).
+    pub(crate) fn char_fallback(
+        &mut self,
+        ch: char,
+        locale: &str,
+    ) -> Option<(FamilyId, SourceId, u32)> {
+        let key = (locale.to_owned(), ch);
+        if let Some(found) = self.char_fallback_found.get(&key) {
+            return *found;
+        }
+        if !self.char_fallback_fonts.contains_key(locale) {
+            let fonts = self.char_fallback_fonts_for(locale);
+            self.char_fallback_fonts.insert(locale.to_owned(), fonts);
+        }
+        let found = self.char_fallback_fonts[locale]
+            .iter()
+            .find(|font| font.charset.has(ch))
+            .and_then(|font| Some((font.family?, font.source, font.index)));
+        self.char_fallback_found.insert(key, found);
+        found
+    }
+
+    /// known-future (wave 4): Chrome's `CachedFontSet::CreateForLocale` and `FillFallbackList`
+    /// (ui/gfx/font_fallback_linux.cc): the fonts, in fontconfig's order for the locale, that
+    /// [`Self::char_fallback`] looks through.
+    fn char_fallback_fonts_for(&mut self, locale: &str) -> Vec<CharFallbackFont> {
+        let Some(config) = self.config.clone() else {
+            return Vec::new();
+        };
+        let Some(mut pattern) = Pattern::new() else {
+            return Vec::new();
+        };
+        if !locale.is_empty() {
+            if let Ok(locale) = CString::new(locale) {
+                pattern.add_string(FC_LANG, &locale);
+            }
+        }
+        pattern.add_bool(FC_SCALABLE, true);
+        config.substitute(&mut pattern, FcMatchPattern);
+        pattern.default_substitute();
+        if locale.is_empty() {
+            pattern.del(FC_LANG);
+        }
+        let Ok(font_set) = config.font_sort(&pattern, false) else {
+            return Vec::new();
+        };
+        let mut fonts = Vec::new();
+        for font in font_set.iter() {
+            // Chrome's IsValidFontFromPattern: no bitmap font, TrueType or CFF only, and a file it may read.
+            if font.get_bool(FC_SCALABLE, 0) != Ok(true) {
+                continue;
+            }
+            match font.get_string(FC_FONTFORMAT, 0) {
+                Ok(format) if format == "TrueType" || format == "CFF" => {}
+                _ => continue,
+            }
+            let Ok(path) = font.get_c_string(FC_FILE, 0) else {
+                continue;
+            };
+            let path = Path::new(OsStr::from_bytes(path.to_bytes()));
+            if path.as_os_str().is_empty() || std::fs::File::open(path).is_err() {
+                continue;
+            }
+            // Chrome passes over a font that cannot say what characters it has.
+            let Ok(charset) = font.get_charset(FC_CHARSET, 0) else {
+                continue;
+            };
+            let index = font.get_int(FC_INDEX, 0).map_or(0, |idx| idx.max(0) as u32);
+            let family = font
+                .get_string(FC_FAMILY, 0)
+                .ok()
+                .and_then(|name| self.name_map.get(name.as_ref()).map(FamilyName::id));
+            let source = self.source_cache.get_or_insert(path).id();
+            fonts.push(CharFallbackFont {
+                family,
+                source,
+                index,
+                charset,
+            });
+        }
+        fonts
     }
 
     pub(crate) fn family(&mut self, id: FamilyId) -> Option<FamilyInfo> {

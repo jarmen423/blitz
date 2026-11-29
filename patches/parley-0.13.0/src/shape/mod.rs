@@ -5,8 +5,9 @@
 //! and `icu` for text analysis.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 use parley_engine::shape::{CharCluster, Coverage};
-use parley_engine::{Analysis, FontInstance, FontInstanceRef, ShapeOptions, Shaper};
+use parley_engine::{Analysis, CharInfo, FontInstance, FontInstanceRef, ShapeOptions, Shaper};
 use smallvec::SmallVec;
 
 use super::layout::Layout;
@@ -275,6 +276,58 @@ struct FontSelector<'a, 'b, B: Brush> {
 
     /// The font to use if [`Self::query`] doesn't return any font.
     last_resort_font: LastResortFont,
+
+    /// known-future (wave 4): Chrome's system font fallback for the segment being shaped, on a collection that has it
+    /// ([`Query::has_system_fallback`]: fontconfig); `None` elsewhere, where the fallback families of
+    /// [`Query::set_fallbacks`] are used, as before.
+    system_fallback: Option<SystemFallback>,
+}
+
+/// known-future (wave 4): the locale Chrome falls back for when the text has no `lang` (its default locale, en-US in
+/// the reference renderer: headless Chrome under `LANG=C.UTF-8`).
+const CHROME_DEFAULT_LOCALE: &str = "en-US";
+
+/// known-future (wave 4): Chrome's system font fallback on Linux for the clusters of one segment, which `select_font`
+/// draws from.
+///
+/// Before the segment's clusters are shaped, each run of them that Chrome shapes with one fallback iterator (one font
+/// stack and attributes, emoji apart) is looked at as a whole: its clusters no font of its `font-family` has are the
+/// holes, and [`fontique::chrome_fallback_fonts`] gives the system fonts Chrome falls back to for them, by a hint
+/// character at a time (fontconfig's first font for the text's locale that has it: [`Query::system_fallback_font`]),
+/// with the last-resort font after them when it gave up. A cluster is then drawn in the first font, of its stack and
+/// then those, that has it all, else in its stack's first font (a `.notdef` glyph where it lacks the character).
+///
+/// So a run of Chinese text with no CJK font on the machine (`同一个面板`) is all `.notdef` boxes, as in Chrome, though
+/// the system has a font with `一` (Noto Traditional Nushu) and one with `、` (Noto Sans Mongolian): the hint is `同`,
+/// which no font has. The fallback families of [`Query::set_fallbacks`] (fontconfig's best font for the script, a Han
+/// font, the system's sans-serif fonts) were looked through for each character on its own, which drew `一` and `、` in
+/// those fonts, and their tall line metrics (Mongolian's ascent and descent are 1.75 em) made the line taller.
+#[derive(Default)]
+struct SystemFallback {
+    /// The segment's clusters, in order (inline objects left out).
+    clusters: Vec<PlanCluster>,
+    /// The characters of the clusters no font of their stack has (the others have none here).
+    chars: Vec<fontique::FallbackHint>,
+    /// The fallback fonts of each run of clusters Chrome shapes with one fallback iterator.
+    runs: Vec<SmallVec<[(fontique::FamilyId, Option<usize>); 2]>>,
+    /// The run whose fonts the query's fallback fonts are (`None`: none).
+    current_run: Option<usize>,
+    /// The cluster `select_font` was last asked about.
+    cursor: usize,
+}
+
+struct PlanCluster {
+    /// The cluster's first byte in the text.
+    start: u32,
+    /// The font stack and attributes of the cluster (`None` for an emoji cluster, which Chrome shapes apart, with the
+    /// emoji font).
+    key: Option<(usize, fontique::Attributes)>,
+    /// Whether a font of the stack has the whole cluster.
+    covered: bool,
+    /// Its characters in [`SystemFallback::chars`].
+    chars: Range<usize>,
+    /// Its run in [`SystemFallback::runs`] (`None` for a run that needs no fallback).
+    run: Option<usize>,
 }
 
 impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
@@ -288,6 +341,9 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
         styles: &'a [ResolvedStyle<B>],
     ) -> Self {
         let attrs = fontique::Attributes::default();
+        let system_fallback = query
+            .has_system_fallback()
+            .then(SystemFallback::default);
 
         Self {
             query,
@@ -298,32 +354,67 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
             attrs,
             query_yields_font: None,
             last_resort_font: LastResortFont::Unresolved,
+            system_fallback,
         }
     }
-}
 
-impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
-    fn begin_segment(
-        &mut self,
-        segment: &parley_engine::itemize::Segment,
-        options: &ShapeOptions<'_>,
-    ) {
-        self.query.set_fallbacks(fontique::FallbackKey::new(
-            segment.script,
-            options.language.as_ref(),
-        ));
-        self.query_yields_font = None;
+    /// known-future (wave 4): the font stack and attributes of a style (what makes a run of text one run for Chrome's
+    /// font fallback).
+    fn font_key(&self, style_index: u16) -> (usize, fontique::Attributes) {
+        let style = &self.styles[style_index as usize];
+        (
+            style.font_family.id(),
+            fontique::Attributes {
+                width: style.font_width,
+                weight: style.font_weight,
+                style: style.font_style,
+            },
+        )
     }
 
-    fn select_font(
+    /// known-future (wave 4): the fallback fonts Chrome's system fallback finds for the run of `clusters` (see
+    /// [`SystemFallback`]), in the order it finds them, with the last-resort font after them when it gave up.
+    fn run_fallback_fonts(
         &mut self,
-        _segment: &parley_engine::itemize::Segment,
-        _options: &ShapeOptions<'_>,
-        cluster: &mut CharCluster,
-    ) -> Option<FontInstanceRef<'_>> {
-        let style_index = cluster.style_index();
-        let is_emoji = cluster.is_emoji();
+        plan: &SystemFallback,
+        clusters: Range<usize>,
+        locale: &str,
+    ) -> SmallVec<[(fontique::FamilyId, Option<usize>); 2]> {
+        let holes: SmallVec<[&[fontique::FallbackHint]; 16]> = clusters
+            .filter(|&i| !plan.clusters[i].covered)
+            .map(|i| &plan.chars[plan.clusters[i].chars.clone()])
+            .collect();
+        let query = &mut *self.query;
+        let (found, gave_up) = fontique::chrome_fallback_fonts(
+            &holes,
+            |hint| {
+                let (family, index) = query.system_fallback_font(hint, locale)?;
+                Some(((family, index), query.fallback_font(family, index)))
+            },
+            |font: &Option<QueryFont>, ch| {
+                font.as_ref()
+                    .and_then(QueryFont::charmap)
+                    .and_then(|charmap| charmap.map(ch))
+                    .is_some_and(|glyph| glyph != 0)
+            },
+        );
+        let mut fonts: SmallVec<[(fontique::FamilyId, Option<usize>); 2]> = found
+            .into_iter()
+            .map(|(family, index)| (family, Some(index)))
+            .collect();
+        if gave_up {
+            // FontCache::GetLastResortFallbackFont
+            if let Some(last) = self.query.system_generic_first(GenericFamily::SansSerif)
+                && !fonts.iter().any(|&(family, _)| family == last)
+            {
+                fonts.push((last, None));
+            }
+        }
+        fonts
+    }
 
+    /// Sets the query's families (with the emoji family for an emoji cluster) and attributes to the style's.
+    fn apply_style(&mut self, style_index: u16, is_emoji: bool) {
         if style_index != self.style_index || is_emoji || self.fonts_id.is_none() {
             self.style_index = style_index;
             let style = &self.styles[style_index as usize];
@@ -351,6 +442,158 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
             if self.attrs != attrs {
                 self.query.set_attributes(attrs);
                 self.attrs = attrs;
+                self.query_yields_font = None;
+            }
+        }
+    }
+}
+
+impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
+    fn begin_segment(
+        &mut self,
+        segment: &parley_engine::itemize::Segment,
+        options: &ShapeOptions<'_>,
+    ) {
+        if let Some(plan) = self.system_fallback.as_mut() {
+            // (known-future, wave 4) the fallback fonts are set run by run, by `select_font`
+            plan.clusters.clear();
+            plan.chars.clear();
+            plan.runs.clear();
+            plan.current_run = None;
+            plan.cursor = 0;
+            self.query.set_fallback_fonts(core::iter::empty());
+        } else {
+            self.query.set_fallbacks(fontique::FallbackKey::new(
+                segment.script,
+                options.language.as_ref(),
+            ));
+        }
+        self.query_yields_font = None;
+    }
+
+    fn wants_plan(&self) -> bool {
+        self.system_fallback.is_some()
+    }
+
+    fn plan_cluster(
+        &mut self,
+        _segment: &parley_engine::itemize::Segment,
+        _options: &ShapeOptions<'_>,
+        cluster: &mut CharCluster,
+        infos: &[CharInfo],
+    ) {
+        if self.system_fallback.is_none() {
+            return;
+        }
+        let style_index = cluster.style_index();
+        let is_emoji = cluster.is_emoji();
+        let key = (!is_emoji).then(|| self.font_key(style_index));
+        // whether a font of the cluster's `font-family` has all of it (Blink's font group fonts)
+        let mut covered = true;
+        if !is_emoji {
+            self.apply_style(style_index, false);
+            covered = false;
+            self.query.family_matches_with(|font| {
+                let Some(charmap) = font.charmap() else {
+                    return fontique::QueryStatus::Continue;
+                };
+                let coverage = cluster.calculate_coverage(|ch| {
+                    font.stands_for(ch as u32) && charmap.map(ch).is_some_and(|g| g != 0)
+                });
+                if coverage.is_complete() {
+                    covered = true;
+                    fontique::QueryStatus::Stop
+                } else {
+                    fontique::QueryStatus::Continue
+                }
+            });
+        }
+        let Some(plan) = self.system_fallback.as_mut() else {
+            return;
+        };
+        // (only a cluster no font of its stack has is a hint for the system's fallback)
+        let first = plan.chars.len();
+        if !covered {
+            for (c, info) in cluster.chars().iter().zip(infos) {
+                plan.chars.push(fontique::FallbackHint::new(
+                    c.ch,
+                    info.script_tag(),
+                    c.contributes_to_shaping,
+                ));
+            }
+        }
+        plan.clusters.push(PlanCluster {
+            start: cluster.range().start,
+            key,
+            covered,
+            chars: first..plan.chars.len(),
+            run: None,
+        });
+    }
+
+    fn end_plan(&mut self, _segment: &parley_engine::itemize::Segment, options: &ShapeOptions<'_>) {
+        let Some(mut plan) = self.system_fallback.take() else {
+            return;
+        };
+        let locale = options
+            .language
+            .as_ref()
+            .map_or(CHROME_DEFAULT_LOCALE, |language| language.as_str());
+        // a run: consecutive clusters of one font stack and attributes (an emoji cluster ends one)
+        let mut start = 0;
+        while start < plan.clusters.len() {
+            let key = plan.clusters[start].key;
+            let mut end = start + 1;
+            while end < plan.clusters.len() && plan.clusters[end].key == key {
+                end += 1;
+            }
+            if let Some((_, attrs)) = key
+                && plan.clusters[start..end].iter().any(|c| !c.covered)
+            {
+                // (the attributes of the run, for the synthesis of the fonts loaded to see what they have)
+                if self.attrs != attrs {
+                    self.query.set_attributes(attrs);
+                    self.attrs = attrs;
+                    self.query_yields_font = None;
+                }
+                let fonts = self.run_fallback_fonts(&plan, start..end, locale);
+                let run = plan.runs.len();
+                plan.runs.push(fonts);
+                for cluster in &mut plan.clusters[start..end] {
+                    cluster.run = Some(run);
+                }
+            }
+            start = end;
+        }
+        self.system_fallback = Some(plan);
+    }
+
+    fn select_font(
+        &mut self,
+        _segment: &parley_engine::itemize::Segment,
+        _options: &ShapeOptions<'_>,
+        cluster: &mut CharCluster,
+    ) -> Option<FontInstanceRef<'_>> {
+        let style_index = cluster.style_index();
+        let is_emoji = cluster.is_emoji();
+        self.apply_style(style_index, is_emoji);
+
+        // known-future (wave 4): after the fonts of the cluster's `font-family`, the fallback fonts Chrome's system
+        // fallback found for the run the cluster is in (none for an emoji cluster)
+        if let Some(plan) = self.system_fallback.as_mut() {
+            let start = cluster.range().start;
+            while plan.cursor < plan.clusters.len() && plan.clusters[plan.cursor].start < start {
+                plan.cursor += 1;
+            }
+            let run = plan
+                .clusters
+                .get(plan.cursor)
+                .filter(|c| c.start == start && !is_emoji)
+                .and_then(|c| c.run);
+            if run != plan.current_run {
+                plan.current_run = run;
+                let fonts = run.map(|run| plan.runs[run].clone()).unwrap_or_default();
+                self.query.set_fallback_fonts(fonts);
                 self.query_yields_font = None;
             }
         }
@@ -520,7 +763,7 @@ fn add_inline_room<B: Brush>(styles: &[ResolvedStyle<B>], shaped: &mut parley_en
             room.push((at(last[s]), 0., st.inline_end_room));
         }
     }
-    let rtl: alloc::vec::Vec<(core::ops::Range<u32>, bool)> = shaped
+    let rtl: alloc::vec::Vec<(Range<u32>, bool)> = shaped
         .runs()
         .iter()
         .map(|r| (r.shaped_clusters_range.clone(), r.bidi_level.is_rtl()))

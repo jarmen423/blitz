@@ -117,18 +117,94 @@ impl<'a> Query<'a> {
         }
     }
 
+    /// known-future (wave 4): whether [`Self::system_fallback_font`] asks the system (fontconfig) as Chrome on Linux
+    /// does. When it does not (another platform, or a collection without system fonts), it finds nothing, and the
+    /// fallback families of [`Self::set_fallbacks`] are the way to fall back.
+    pub fn has_system_fallback(&self) -> bool {
+        self.collection.has_system_char_fallback()
+    }
+
+    /// known-future (wave 4): the font Chrome on Linux falls back to for a character that none of the fonts a run's
+    /// `font-family` names has, for the text's locale (its BCP 47 tag, as Chrome passes it to fontconfig: `zh-CN`):
+    /// the first font fontconfig sorts for that locale whose character set holds the character (Chrome's
+    /// `gfx::GetFallbackFontForChar`). A family, and the index in it of the very font found (Chrome draws with that
+    /// font, not with the family's face for the text's weight and style). `None` when no system font has the
+    /// character, or without [`Self::has_system_fallback`].
+    ///
+    /// Chrome asks this once per *hint* character of what a run's fonts leave undrawn, not per character (Blink's
+    /// `FontFallbackIterator`); see parley's `FontSelector`.
+    pub fn system_fallback_font(&mut self, ch: char, locale: &str) -> Option<(FamilyId, usize)> {
+        self.collection.system_char_fallback(ch, locale)
+    }
+
+    /// known-future (wave 4): the system's own first family for a generic family (fontconfig's choice for it, as
+    /// Chrome's last-resort font comes from it), even where the collection replaced the generic family's families.
+    pub fn system_generic_first(&self, generic: GenericFamily) -> Option<FamilyId> {
+        self.collection.system_generic_first(generic)
+    }
+
+    /// known-future (wave 4): replaces the fallback families with these, in this order, as Chrome's system fallback
+    /// chose them for a run (see [`Self::system_fallback_font`]): a family with the index of one of its fonts is that
+    /// font alone; a family with `None` is its face for the attributes, as for [`Self::set_families`]. Fonts reached
+    /// here are fallback fonts (Chrome's rule for faking bold applies). A later [`Self::set_fallbacks`] replaces them.
+    pub fn set_fallback_fonts(&mut self, fonts: impl IntoIterator<Item = (FamilyId, Option<usize>)>) {
+        self.state.fallback_families.clear();
+        self.state
+            .fallback_families
+            .extend(fonts.into_iter().map(|(id, index)| CachedFamily {
+                pinned: index,
+                ..CachedFamily::new(id)
+            }));
+        self.fallbacks = None;
+    }
+
+    /// known-future (wave 4): the font of `family` at `index` (one of [`Self::system_fallback_font`]'s), as a fallback
+    /// font for the current attributes; `None` if it cannot be loaded.
+    pub fn fallback_font(&mut self, family: FamilyId, index: usize) -> Option<QueryFont> {
+        let info = self.collection.family(family)?;
+        let mut slot = Entry::Vacant;
+        load_font_at(
+            &info,
+            index,
+            self.attributes,
+            &mut slot,
+            self.source_cache,
+            true,
+        )
+        .cloned()
+    }
+
     /// Invokes the given callback with all fonts that match the current
     /// settings.
     ///
     /// Return [`QueryStatus::Stop`] to end iterating over the matching
     /// fonts or [`QueryStatus::Continue`] to continue iterating.
-    pub fn matches_with<'q>(&'q mut self, mut f: impl FnMut(&'q QueryFont) -> QueryStatus) {
+    pub fn matches_with<'q>(&'q mut self, f: impl FnMut(&'q QueryFont) -> QueryStatus) {
+        self.matches_impl(true, f);
+    }
+
+    /// known-future (wave 4): [`Self::matches_with`] over the families of [`Self::set_families`] alone, not the
+    /// fallback families.
+    pub fn family_matches_with<'q>(&'q mut self, f: impl FnMut(&'q QueryFont) -> QueryStatus) {
+        self.matches_impl(false, f);
+    }
+
+    fn matches_impl<'q>(
+        &'q mut self,
+        with_fallbacks: bool,
+        mut f: impl FnMut(&'q QueryFont) -> QueryStatus,
+    ) {
         let n_families = self.state.families.len();
+        let n_fallbacks = if with_fallbacks {
+            self.state.fallback_families.len()
+        } else {
+            0
+        };
         for (k, family) in self
             .state
             .families
             .iter_mut()
-            .chain(self.state.fallback_families.iter_mut())
+            .chain(self.state.fallback_families.iter_mut().take(n_fallbacks))
             .enumerate()
         {
             // known-future (outside round 5): a fallback family's fonts are faked bold by Chrome's fallback rule
@@ -148,6 +224,21 @@ impl<'a> Query<'a> {
             let Entry::Ok(family_info) = &family.family else {
                 continue;
             };
+            // known-future (wave 4): a font chosen by Chrome's system fallback is that font alone
+            if let Some(index) = family.pinned {
+                if let Some(font) = load_font_at(
+                    family_info,
+                    index,
+                    self.attributes,
+                    &mut family.default,
+                    self.source_cache,
+                    fallback,
+                ) && f(font) == QueryStatus::Stop
+                {
+                    return;
+                }
+                continue;
+            }
             let bucket = load_bucket(
                 family_info,
                 self.attributes,
@@ -345,6 +436,25 @@ fn load_font<'a>(
     source_cache: &mut SourceCache,
     fallback: bool,
 ) -> Option<&'a QueryFont> {
+    load_font_at(
+        family,
+        family.default_font_index(),
+        attributes,
+        font,
+        source_cache,
+        fallback,
+    )
+}
+
+/// The font of `family` at `family_index` (known-future, wave 4: [`load_font`] for any of the family's fonts).
+fn load_font_at<'a>(
+    family: &FamilyInfo,
+    family_index: usize,
+    attributes: Attributes,
+    font: &'a mut Entry<QueryFont>,
+    source_cache: &mut SourceCache,
+    fallback: bool,
+) -> Option<&'a QueryFont> {
     match font {
         Entry::Error => None,
         Entry::Ok(font) => Some(font),
@@ -352,7 +462,6 @@ fn load_font<'a>(
             // Set to error in case we fail. This simplifies
             // the following code.
             *status = Entry::Error;
-            let family_index = family.default_font_index();
             let font_info = family.fonts().get(family_index)?;
             let blob = font_info.load(Some(source_cache))?;
             let blob_index = font_info.index();
@@ -385,6 +494,9 @@ struct CachedFamily {
     family: Entry<FamilyInfo>,
     best: Entry<SmallVec<[QueryFont; 1]>>,
     default: Entry<QueryFont>,
+    /// known-future (wave 4): the index of the one font of the family to use (in `default`), for a font found by
+    /// Chrome's system fallback (see [`Query::set_fallback_fonts`])
+    pinned: Option<usize>,
 }
 
 impl CachedFamily {
@@ -394,6 +506,7 @@ impl CachedFamily {
             family: Entry::Vacant,
             best: Entry::Vacant,
             default: Entry::Vacant,
+            pinned: None,
         }
     }
 

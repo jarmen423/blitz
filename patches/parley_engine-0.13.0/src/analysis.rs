@@ -514,6 +514,12 @@ impl CharInfo {
     pub fn is_inline_object(self) -> bool {
         self.flags & Self::INLINE_OBJECT_MASK != 0
     }
+
+    /// known-future (wave 4): the character's Unicode Script property as an ISO 15924 tag (`Zyyy` for Common, `Zinh`
+    /// for Inherited, `Zzzz` for Unknown), as `fontique::FallbackHint` takes it.
+    pub fn script_tag(self) -> parlance::Script {
+        crate::itemize::icu_script_to_parlance_script(self.script)
+    }
 }
 
 pub(crate) fn analyze_text(
