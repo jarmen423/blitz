@@ -158,15 +158,16 @@ impl<'a> Query<'a> {
         self.fallbacks = None;
     }
 
-    /// known-future (wave 4): the font of `family` at `index` (one of [`Self::system_fallback_font`]'s), as a fallback
-    /// font for the current attributes; `None` if it cannot be loaded.
+    /// known-future (wave 4): the font of `family` at `index` (one of [`Self::system_fallback_font`]'s), loaded with
+    /// default attributes so fallback planning can inspect its charmap without mutating query attributes; `None` if it
+    /// cannot be loaded.
     pub fn fallback_font(&mut self, family: FamilyId, index: usize) -> Option<QueryFont> {
         let info = self.collection.family(family)?;
         let mut slot = Entry::Vacant;
         load_font_at(
             &info,
             index,
-            self.attributes,
+            Attributes::default(),
             &mut slot,
             self.source_cache,
             true,

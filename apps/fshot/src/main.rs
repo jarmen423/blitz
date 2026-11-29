@@ -2225,6 +2225,42 @@ mod tests {
         }
     }
 
+    /// W4 B1 regression: fallback planning in `FontSelector::end_plan` must not mutate query attributes without
+    /// invalidating cached style state, or an intermediate bold/italic fallback span bleeds onto leading regular text.
+    #[test]
+    fn fallback_planning_does_not_bleed_style_attributes_onto_leading_text() {
+        let _one_at_a_time = page_tests();
+        let lead_strip = |body: &str, chrome_generics: bool| -> Vec<u8> {
+            let meta = if chrome_generics {
+                "<meta name=\"fshot-generics\" content=\"chrome\">"
+            } else {
+                ""
+            };
+            let html = format!(
+                "<!doctype html><html lang=\"en\"><head><meta charset=\"UTF-8\">{meta}                 <style>body{{margin:0;background:#fff;color:#000;font-family:sans-serif;font-size:28px;line-height:40px}}</style>                 </head><body><div>{body}</div></body></html>"
+            );
+            let ctx = chrome_generics.then(|| blitz_dom::BaseDocument::default_font_context_with_chrome_generics(true));
+            let mut document = load_html(&html, "file:///fshot-w4-b1-test.html".into(), "a test's page", 400, 50, ctx).document;
+            let rgba = render(&mut document, 400, 50, true);
+            // Crop x in 0..145 covering "Hello world " before the styled span.
+            let mut strip = Vec::with_capacity(50 * 145 * 4);
+            for y in 0..50 {
+                let row = y * 400 * 4;
+                strip.extend_from_slice(&rgba[row..row + 145 * 4]);
+            }
+            strip
+        };
+        for chrome_generics in [false, true] {
+            let ref_bold = lead_strip("Hello world <b>x</b> tail", chrome_generics);
+            let got_bold = lead_strip("Hello world <b>&#x2605;</b> tail", chrome_generics);
+            assert_eq!(got_bold, ref_bold, "bold fallback span bled onto leading regular text (chrome_generics={chrome_generics})");
+
+            let ref_italic = lead_strip("Hello world <i>x</i> tail", chrome_generics);
+            let got_italic = lead_strip("Hello world <i>&#x2605;</i> tail", chrome_generics);
+            assert_eq!(got_italic, ref_italic, "italic fallback span bled onto leading regular text (chrome_generics={chrome_generics})");
+        }
+    }
+
     /// B4: where a sticky box's two insets of an axis cannot both hold, the start one (`top`, `left`) has the
     /// last word: it is applied to the box as the end one left it.
     #[test]

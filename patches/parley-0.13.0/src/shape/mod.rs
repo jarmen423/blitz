@@ -547,15 +547,9 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
             while end < plan.clusters.len() && plan.clusters[end].key == key {
                 end += 1;
             }
-            if let Some((_, attrs)) = key
+            if key.is_some()
                 && plan.clusters[start..end].iter().any(|c| !c.covered)
             {
-                // (the attributes of the run, for the synthesis of the fonts loaded to see what they have)
-                if self.attrs != attrs {
-                    self.query.set_attributes(attrs);
-                    self.attrs = attrs;
-                    self.query_yields_font = None;
-                }
                 let fonts = self.run_fallback_fonts(&plan, start..end, locale);
                 let run = plan.runs.len();
                 plan.runs.push(fonts);
