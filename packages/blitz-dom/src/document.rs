@@ -1363,8 +1363,17 @@ impl BaseDocument {
         // without holding a borrow to the Document
         let rx = self.rx.take().unwrap();
 
-        while let Ok(msg) = rx.try_recv() {
-            self.handle_message(msg);
+        // known-future (wave 6): what has arrived is taken together, and the fonts among it in the order of
+        // their `@font-face` rules, not in the order their files happened to be read in
+        loop {
+            let mut batch: Vec<DocumentEvent> = rx.try_iter().collect();
+            if batch.is_empty() {
+                break;
+            }
+            put_fonts_in_rule_order(&mut batch);
+            for msg in batch {
+                self.handle_message(msg);
+            }
         }
 
         // Put Reciever back
@@ -1495,6 +1504,10 @@ impl BaseDocument {
 
                 // TODO: see if we can only invalidate if resolved fonts may have changed
                 self.invalidate_inline_contexts();
+                // known-future (wave 6): and the size of everything that was measured with the fonts there were
+                // until now. The text boxes alone do not hold all of it: a page laid out while its fonts were
+                // arriving kept sizes from in between, and gave them back after a later change of style.
+                self.mark_all_damaged();
             }
             Resource::None => {
                 // Do nothing
@@ -2991,6 +3004,26 @@ impl AsMut<BaseDocument> for BaseDocument {
     }
 }
 
+/// known-future (wave 6): the fonts among `batch` in the order of their `@font-face` rules
+/// ([`crate::net::FontFaceOverrides::order`]), in the places the fonts have; every other message where it is
+fn put_fonts_in_rule_order(batch: &mut [DocumentEvent]) {
+    fn order(msg: &DocumentEvent) -> Option<u32> {
+        match msg {
+            DocumentEvent::ResourceLoad(ResourceLoadResponse { result: Ok(Resource::Font(_, o)), .. }) => Some(o.order.unwrap_or(0)),
+            _ => None,
+        }
+    }
+    let places: Vec<usize> = (0..batch.len()).filter(|&i| order(&batch[i]).is_some()).collect();
+    // (an insertion sort over the fonts' places: they are few, and it keeps equal ones as they came)
+    for k in 1..places.len() {
+        let mut j = k;
+        while j > 0 && order(&batch[places[j - 1]]) > order(&batch[places[j]]) {
+            batch.swap(places[j - 1], places[j]);
+            j -= 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod zoom_tests {
     use super::*;
@@ -3885,4 +3918,42 @@ fn chrome_linux_generics(collection: &mut parley::fontique::Collection) {
 /// (The environment is only read here, never written.)
 fn chrome_generics_from_env() -> bool {
     matches!(std::env::var("BLITZ_CHROME_GENERICS").as_deref(), Ok("1"))
+}
+
+#[cfg(test)]
+mod font_order_tests {
+    use super::*;
+
+    fn font(order: Option<u32>, id: usize) -> DocumentEvent {
+        let o = crate::net::FontFaceOverrides { order, ..Default::default() };
+        DocumentEvent::ResourceLoad(ResourceLoadResponse {
+            request_id: id,
+            node_id: None,
+            resolved_url: None,
+            result: Ok(Resource::Font(blitz_traits::net::Bytes::new(), o)),
+        })
+    }
+
+    fn other(id: usize) -> DocumentEvent {
+        DocumentEvent::ResourceLoad(ResourceLoadResponse { request_id: id, node_id: None, resolved_url: None, result: Ok(Resource::None) })
+    }
+
+    fn ids(b: &[DocumentEvent]) -> Vec<usize> {
+        b.iter()
+            .map(|m| match m {
+                DocumentEvent::ResourceLoad(r) => r.request_id,
+                _ => unreachable!(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fonts_are_registered_in_the_order_of_their_rules_and_nothing_else_moves() {
+        let mut b = vec![font(Some(3), 1), other(2), font(Some(1), 3), other(4), font(Some(2), 5), font(Some(1), 6)];
+        put_fonts_in_rule_order(&mut b);
+        assert_eq!(ids(&b), [3, 2, 6, 4, 5, 1]);
+        let mut b = vec![other(1), other(2)];
+        put_fonts_in_rule_order(&mut b);
+        assert_eq!(ids(&b), [1, 2]);
+    }
 }

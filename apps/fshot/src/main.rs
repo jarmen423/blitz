@@ -707,6 +707,21 @@ impl NetHandler for SyncAnswer {
     }
 }
 
+/// known-future (wave 6): FSHOT_TEST_LATE=<seed>, for tests: every `file:` address is read up to 60 ms late, each by
+/// its own amount, so that files arrive in another order for every seed
+fn late_by(url: &url::Url) -> Option<u64> {
+    static SEED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let seed = (*SEED.get_or_init(|| std::env::var("FSHOT_TEST_LATE").ok().and_then(|s| s.parse().ok())))?;
+    if url.scheme() != "file" {
+        return None;
+    }
+    let mut h = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xcbf2_9ce4_8422_2325;
+    for b in url.as_str().bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Some((h >> 20) % 60)
+}
+
 impl NetProvider for FetchGuard {
     fn fetch(&self, doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
         let url = request.url.to_string();
@@ -729,6 +744,20 @@ impl NetProvider for FetchGuard {
         }
         if self.allows(&request.url) {
             let watched = Box::new(WatchFailure { inner: handler, url, failed: Arc::clone(&self.failed) });
+            if let Some(ms) = late_by(&request.url) {
+                let (inner, pending, late) = (Arc::clone(&self.inner), Arc::clone(&self.pending), request.url.to_string());
+                pending.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    match inner.fetch_sync(doc_id, request) {
+                        Some(Ok((url, bytes))) => watched.bytes(url, bytes),
+                        Some(Err(error)) => watched.error(late, error),
+                        None => watched.error(late, "cannot be read late".into()),
+                    }
+                    pending.fetch_sub(1, Ordering::SeqCst);
+                });
+                return;
+            }
             return self.inner.fetch(doc_id, request, watched);
         }
         handler.error(url, REFUSED.into());
@@ -862,6 +891,22 @@ fn load_html(html: &str, url: String, input: &str, vw: u32, vh: u32, font_ctx: O
     let img = LocalName::from("img");
     let src = LocalName::from("src");
     let t0 = Instant::now();
+    // known-future (wave 6): nothing is laid out before every file the page names by itself (its fonts and style
+    // sheets) is there. A page laid out while its fonts arrive is another page for every order they arrive in.
+    loop {
+        let idle = || net.is_empty() && guard.pending.load(Ordering::SeqCst) == 0;
+        let was_idle = idle();
+        document.as_mut().handle_messages();
+        // (idle before and after: what was handled asked for nothing more)
+        if was_idle && idle() && !document.as_ref().has_pending_critical_resources() {
+            break;
+        }
+        if t0.elapsed().as_secs() > 30 {
+            eprintln!("warning: {input}: fonts or style sheets still missing after 30 s");
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     loop {
         document.resolve(0.0);
         let doc = document.as_ref();
