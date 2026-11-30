@@ -18,7 +18,7 @@ use super::kurbo_css::CssBox;
 use crate::blend::convert_blend_mode;
 use crate::color::{Color, ToColorColor};
 use crate::debug_overlay::render_debug_overlay;
-use crate::filters::{convert_filter_list, convert_filters};
+use crate::filters::{StyloFilter, convert_filter_list, convert_filters};
 use crate::kurbo_css::NonUniformRoundedRectRadii;
 use crate::layers::LayerManager;
 use crate::sizing::compute_object_fit;
@@ -143,6 +143,61 @@ pub struct BlitzDomPainter<'dom, 'a> {
 
     // Pre-computed `Scene`s for each CustomWidget
     pub(crate) custom_widget_scenes: &'a CustomWidgetSceneMap,
+
+    /// known-future (wave 6): how far what is drawn can be seen from the boxes it is drawn for, in
+    /// the scene's pixels (`ink_reach`): that far out of view a box is still drawn
+    pub(crate) ink_reach: f64,
+}
+
+/// known-future (wave 6): the largest distance, in the scene's pixels, at which any element of the document can be
+/// seen outside its own box: its shadows and outline, and what the filters on it and around it carry on from there.
+/// One number for the document: it only says what is not worth drawing.
+fn ink_reach(dom: &BaseDocument, root: NodeId, scale: f64) -> f64 {
+    fn visit(dom: &BaseDocument, id: NodeId, scale: f64, around: f64, reach: &mut f64) {
+        let Some(node) = dom.get_node(id) else { return };
+        let (mut scale, mut around) = (scale, around);
+        if let Some(styles) = node.primary_styles() {
+            // (the most a matrix stretches a length by: its larger singular value)
+            if let Some([a, b, c, d, ..]) = node.transform().as_ref().map(|t| t.as_coeffs()) {
+                let (squares, det) = (a * a + b * b + c * c + d * d, a * d - b * c);
+                scale *= ((squares + (squares * squares - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt();
+            }
+            let effects = styles.get_effects();
+            for filter in effects.filter.0.iter() {
+                around += scale
+                    * match filter {
+                        StyloFilter::Blur(radius) => 3.0 * f64::from(radius.px()),
+                        StyloFilter::DropShadow(shadow) => {
+                            f64::from(shadow.horizontal.px().abs().max(shadow.vertical.px().abs()) + 3.0 * shadow.blur.px())
+                        }
+                        // (an SVG filter's region: a tenth of the box around it, if it says nothing else)
+                        StyloFilter::Url(_) => {
+                            let overflow = node.scrollable_overflow();
+                            overflow.width().max(overflow.height())
+                        }
+                        _ => 0.0,
+                    };
+            }
+            let mut ink = 0.0_f32;
+            for shadow in effects.box_shadow.0.iter().filter(|s| !s.inset) {
+                let offset = shadow.base.horizontal.px().abs().max(shadow.base.vertical.px().abs());
+                ink = ink.max(offset + shadow.spread.px().max(0.0) + 1.5 * shadow.base.blur.px());
+            }
+            let text = styles.get_inherited_text();
+            for shadow in text.text_shadow.0.iter() {
+                ink = ink.max(shadow.horizontal.px().abs().max(shadow.vertical.px().abs()) + 1.5 * shadow.blur.px());
+            }
+            let outline = styles.get_outline();
+            let outline_reach = outline.outline_width.0.to_f32_px() + outline.outline_offset.to_f32_px().max(0.0);
+            *reach = reach.max(around + scale * f64::from(ink.max(outline_reach)));
+        }
+        for child in node.children.iter().copied().chain(node.before()).chain(node.after()) {
+            visit(dom, child, scale, around, reach);
+        }
+    }
+    let mut reach = 0.0;
+    visit(dom, root, scale, 0.0, &mut reach);
+    if reach.is_finite() { reach } else { f64::from(f32::MAX) }
 }
 
 impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
@@ -182,6 +237,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             draw_text_context: RefCell::new(DrawTextContext::default()),
             selection_ranges,
             custom_widget_scenes,
+            ink_reach: root_element_id.map_or(0.0, |root| ink_reach(dom, root, scale)),
         }
     }
 
@@ -544,12 +600,15 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // also culls elements scrolled out of view inside a clipping/scrolling container.
         // known-future: a stacking context that paints out-of-flow boxes of an outer containing
         // block (`Node::adopts_oof`) is not bounded by its own box and overflow: not culled.
+        // known-future (wave 6): a box is not all that is seen of an element: a shadow, an outline or a filter (its own or one
+        // around it) brings in what is `ink_reach` away.
         let adopts_oof = node.adopts_oof.get();
+        let reach = self.ink_reach;
         if !adopts_oof
-            && (!recording && (screen_bbox.x1 < clip_rect.x0)
-                || !recording && screen_bbox.x0 > clip_rect.x1
-                || !recording && screen_bbox.y1 < clip_rect.y0
-                || !recording && screen_bbox.y0 > clip_rect.y1)
+            && (!recording && (screen_bbox.x1 + reach < clip_rect.x0)
+                || !recording && screen_bbox.x0 - reach > clip_rect.x1
+                || !recording && screen_bbox.y1 + reach < clip_rect.y0
+                || !recording && screen_bbox.y0 - reach > clip_rect.y1)
         {
             return;
         }
