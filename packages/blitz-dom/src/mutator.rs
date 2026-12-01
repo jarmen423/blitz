@@ -1374,12 +1374,15 @@ impl<'doc> DocumentMutator<'doc> {
         let Some(url) = self.doc.url.resolve_relative(href) else {
             return;
         };
+        let place = crate::net::RulePlace::next();
+        self.doc.sheet_places.insert(node.id, place);
         let handler = ResourceHandler::new(
             self.doc.tx.clone(),
             self.doc.id(),
             Some(node.id),
             self.doc.shell_provider.clone(),
             StylesheetHandler {
+                place,
                 source_url: url.clone(),
                 guard: self.doc.guard.clone(),
                 net_provider: self.doc.net_provider.clone(),

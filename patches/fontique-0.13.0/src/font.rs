@@ -32,7 +32,7 @@ pub struct FontInfo {
     unicode_ranges: Option<alloc::sync::Arc<[(u32, u32)]>>,
     /// known-future (wave 2): where the face's `@font-face` rule comes among the others (later rules have
     /// larger numbers; 0 for a face that no rule declares)
-    css_order: u32,
+    css_order: u128,
     axes: AxisVec,
     attr_axes: u8,
     charmap_index: CharmapIndex,
@@ -109,7 +109,7 @@ impl FontInfo {
     }
 
     /// known-future (wave 2): where the face's `@font-face` rule comes among the others (0: no rule)
-    pub fn css_order(&self) -> u32 {
+    pub fn css_order(&self) -> u128 {
         self.css_order
     }
 
@@ -578,7 +578,7 @@ pub struct FontInfoOverride<'a> {
     /// known-future (wave 2): where the `@font-face` rule comes among the others, later rules having larger
     /// numbers. Of the faces that could draw a character, the one declared last is used (CSS Fonts 4, 5.2: "in
     /// reverse order of @font-face rule definition").
-    pub css_order: Option<u32>,
+    pub css_order: Option<u128>,
     /// Default values for the font's variation axes. Axes not included within
     /// the font will be ignored.
     pub axes: Option<&'a [(Tag, f32)]>,

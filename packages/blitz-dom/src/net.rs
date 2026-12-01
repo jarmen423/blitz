@@ -63,9 +63,53 @@ pub struct FontFaceOverrides {
     /// known-future (wave 2): the `unicode-range` descriptor, as inclusive ranges of code points:
     /// the face is used for those characters alone (patches/fontique-0.13.0)
     pub unicode_ranges: Option<Vec<(u32, u32)>>,
-    /// known-future (wave 2): where the rule comes among the `@font-face` rules read so far (from
-    /// 1 up): of the faces that could draw a character, the one declared last is used
-    pub order: Option<u32>,
+    /// known-future (wave 2): where the rule comes among the `@font-face` rules ([`RulePlace`]): of
+    /// the faces that could draw a character, the one declared last is used
+    pub order: Option<u128>,
+}
+
+/// known-future (wave 6): where the rules of a style sheet come among those of the others: by the order the sheets are
+/// named in (a `<style>` or a `<link>` when the parser comes to it, an `@import` inside its sheet), never by
+/// the order their files arrive in. As one number, from the top: the sheet's turn (32 bits), the `@import` in it and those
+/// inside that (12 bits each, three deep; a sheet's own rules come after all it imports), the rule (20 bits), and the
+/// number of rules read so far (32 bits: of two rules in one place the one read last).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RulePlace {
+    place: u128,
+    depth: u32,
+}
+
+impl RulePlace {
+    const LEVELS: u32 = 3;
+
+    /// The place of the next style sheet the document names
+    pub fn next() -> Self {
+        static SHEETS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let turn = SHEETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        RulePlace { place: u128::from(turn) << 88, depth: 0 }
+    }
+
+    fn level(depth: u32, n: u128) -> u128 {
+        n << (52 + 12 * (Self::LEVELS - 1 - depth))
+    }
+
+    /// The place of the `n`th sheet this one imports
+    fn import(self, n: u32) -> Self {
+        if self.depth >= Self::LEVELS {
+            return self;
+        }
+        RulePlace { place: self.place | Self::level(self.depth, u128::from(n.min(0xFFE))), depth: self.depth + 1 }
+    }
+
+    /// The place of the `n`th of this sheet's own rules
+    fn rule(self, n: usize) -> u128 {
+        let mut place = self.place;
+        for depth in self.depth..Self::LEVELS {
+            place |= Self::level(depth, 0xFFF);
+        }
+        let read = FONT_FACE_RULES_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        place | ((n.min(0xF_FFFF) as u128) << 32) | u128::from(read)
+    }
 }
 
 /// known-future (wave 2): the number of `@font-face` rules read so far, in this process: each rule
@@ -156,6 +200,8 @@ pub struct StylesheetHandler {
     pub guard: SharedRwLock,
     pub net_provider: Arc<dyn NetProvider>,
     pub abort_signal: Option<AbortSignal>,
+    /// known-future (wave 6): where the sheet comes among the others
+    pub place: RulePlace,
 }
 
 impl NetHandler for ResourceHandler<StylesheetHandler> {
@@ -182,6 +228,8 @@ impl NetHandler for ResourceHandler<StylesheetHandler> {
                 shell_provider: self.shell_provider.clone(),
                 abort_signal: self.data.abort_signal.clone(),
                 import_depth: 0,
+                place: self.data.place,
+                imports: Default::default(),
             }),
             None, // error_reporter
             QuirksMode::NoQuirks,
@@ -210,6 +258,9 @@ pub(crate) struct StylesheetLoader {
     /// Depth of `@import` nesting for the stylesheet this loader is parsing
     /// (0 for a top-level stylesheet)
     pub(crate) import_depth: usize,
+    /// known-future (wave 6): where the sheet comes among the others, and how many it has imported so far
+    pub(crate) place: RulePlace,
+    pub(crate) imports: Arc<std::sync::atomic::AtomicU32>,
 }
 impl ServoStylesheetLoader for StylesheetLoader {
     fn request_stylesheet(
@@ -245,6 +296,7 @@ impl ServoStylesheetLoader for StylesheetLoader {
             source_location: location,
         };
 
+        let nth = self.imports.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let url = import.url.url().unwrap().clone();
         let import = ServoArc::new(lock.wrap(import));
         self.net_provider.fetch(
@@ -259,6 +311,8 @@ impl ServoStylesheetLoader for StylesheetLoader {
                     url: url.clone(),
                     loader: StylesheetLoader {
                         import_depth: self.import_depth + 1,
+                        place: self.place.import(nth),
+                        imports: Default::default(),
                         ..self.clone()
                     },
                     lock: lock.clone(),
@@ -310,6 +364,7 @@ impl NetHandler for ResourceHandler<NestedStylesheetHandler> {
             &self.shell_provider,
             &self.data.lock.read(),
             self.data.loader.abort_signal.as_ref(),
+            self.data.loader.place,
         );
 
         let import_rule = self.data.import_rule.clone();
@@ -409,6 +464,7 @@ pub(crate) fn fetch_font_face(
     shell_provider: &Arc<dyn ShellProvider>,
     read_guard: &SharedRwLockReadGuard,
     abort_signal: Option<&AbortSignal>,
+    place: RulePlace,
 ) {
     fetch_font_face_rules(
         sheet.contents(read_guard).rules(read_guard).iter(),
@@ -419,6 +475,7 @@ pub(crate) fn fetch_font_face(
         shell_provider,
         read_guard,
         abort_signal,
+        place,
     )
 }
 
@@ -433,9 +490,11 @@ pub(crate) fn fetch_font_face_rules<'a>(
     shell_provider: &Arc<dyn ShellProvider>,
     read_guard: &SharedRwLockReadGuard,
     abort_signal: Option<&AbortSignal>,
+    place: RulePlace,
 ) {
     rules
-        .filter_map(|rule| match rule {
+        .enumerate()
+        .filter_map(|(nth, rule)| match rule {
             CssRule::FontFace(font_face) => {
                 let descriptor = &font_face.read_with(read_guard).descriptors;
                 let family = descriptor.font_family.as_ref()?;
@@ -478,9 +537,7 @@ pub(crate) fn fetch_font_face_rules<'a>(
                         .unicode_range
                         .as_ref()
                         .map(|ranges| ranges.iter().map(|r| (r.start, r.end)).collect()),
-                    order: Some(
-                        FONT_FACE_RULES_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
-                    ),
+                    order: Some(place.rule(nth)),
                 };
                 Some((src, overrides))
             }
@@ -690,6 +747,27 @@ impl ImageHandler {
             "Could not parse image ({} bytes): image-crate error: {image_err}; svg fallback error: {svg_err}",
             bytes.len()
         ))
+    }
+}
+
+#[cfg(test)]
+mod rule_place_tests {
+    use super::RulePlace;
+
+    #[test]
+    fn rules_come_in_the_order_they_are_declared_in() {
+        let (a, b) = (RulePlace::next(), RulePlace::next());
+        // (read in another order than declared in)
+        let last = b.rule(0);
+        let own = a.rule(0);
+        let second = a.import(1).rule(0);
+        let nested = a.import(0).import(3).rule(7);
+        let first = a.import(0).rule(0);
+        let deep = a.import(0).import(3).import(1).import(9).import(4).rule(0);
+        assert!(deep < nested && nested < first && first < second && second < own && own < last);
+        assert!(a.rule(1) < a.rule(2) && a.rule(2) < a.rule(2));
+        assert!(a.rule(usize::MAX) < b.import(0).rule(0));
+        assert!(a.import(u32::MAX).rule(0) < a.rule(0));
     }
 }
 

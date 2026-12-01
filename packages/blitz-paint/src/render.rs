@@ -45,6 +45,7 @@ use style::{
     },
 };
 
+use style::values::computed::{BorderStyle, OutlineStyle};
 use kurbo::{self, Affine, Insets, Point, Rect, Shape, Size, Stroke, Vec2};
 use peniko::{self, BlendMode, Fill, ImageData, ImageSampler};
 use style::computed_values::isolation::T as Isolation;
@@ -144,18 +145,52 @@ pub struct BlitzDomPainter<'dom, 'a> {
     // Pre-computed `Scene`s for each CustomWidget
     pub(crate) custom_widget_scenes: &'a CustomWidgetSceneMap,
 
-    /// known-future (wave 6): how far what is drawn can be seen from the boxes it is drawn for, in
-    /// the scene's pixels (`ink_reach`): that far out of view a box is still drawn
-    pub(crate) ink_reach: f64,
+    /// known-future (wave 6): how far an element is seen from its box: that far out of view it is still drawn
+    pub(crate) ink_reach: InkReach,
 }
 
-/// known-future (wave 6): the largest distance, in the scene's pixels, at which any element of the document can be
-/// seen outside its own box: its shadows and outline, and what the filters on it and around it carry on from there.
-/// One number for the document: it only says what is not worth drawing.
-fn ink_reach(dom: &BaseDocument, root: NodeId, scale: f64) -> f64 {
-    fn visit(dom: &BaseDocument, id: NodeId, scale: f64, around: f64, reach: &mut f64) {
-        let Some(node) = dom.get_node(id) else { return };
+/// known-future (wave 6): how far from its box, in the scene's pixels, an element (with what it holds) can be seen: its
+/// shadows and outline, and what the filters on it and around it carry on from there. Only what is not worth
+/// drawing is decided by it, so it may be more than it has to be, never less.
+#[derive(Default)]
+pub(crate) struct InkReach {
+    /// (nothing in here where nothing in the document reaches out of its box)
+    of: HashMap<NodeId, f32>,
+    /// for a box that is no element (an anonymous one): the most any has
+    most: f32,
+}
+
+impl InkReach {
+    /// More than any picture is wide: what nothing can be told about (an SVG filter)
+    const ANY: f64 = 1e9;
+
+    fn new(dom: &BaseDocument, root: NodeId, scale: f64) -> Self {
+        let mut reach = InkReach::default();
+        reach.visit(dom, root, scale, 0.0);
+        if reach.most == 0.0 {
+            reach.of = HashMap::new();
+        }
+        reach
+    }
+
+    fn get(&self, id: NodeId) -> f64 {
+        if self.most == 0.0 {
+            return 0.0;
+        }
+        f64::from(self.of.get(&id).copied().unwrap_or(self.most))
+    }
+
+    /// `around`: what the filters above reach. Returns how far the element and all it holds is seen, that included.
+    fn visit(&mut self, dom: &BaseDocument, id: NodeId, scale: f64, around: f64) -> f64 {
+        let Some(node) = dom.get_node(id) else {
+            return 0.0;
+        };
         let (mut scale, mut around) = (scale, around);
+        let mut ink = 0.0_f32;
+        // (nothing of it is drawn, however much it holds)
+        if node.element_data().is_some() && matches!(node.taffy_display(), taffy::Display::None) {
+            return 0.0;
+        }
         if let Some(styles) = node.primary_styles() {
             // (the most a matrix stretches a length by: its larger singular value)
             if let Some([a, b, c, d, ..]) = node.transform().as_ref().map(|t| t.as_coeffs()) {
@@ -164,21 +199,16 @@ fn ink_reach(dom: &BaseDocument, root: NodeId, scale: f64) -> f64 {
             }
             let effects = styles.get_effects();
             for filter in effects.filter.0.iter() {
-                around += scale
-                    * match filter {
-                        StyloFilter::Blur(radius) => 3.0 * f64::from(radius.px()),
-                        StyloFilter::DropShadow(shadow) => {
-                            f64::from(shadow.horizontal.px().abs().max(shadow.vertical.px().abs()) + 3.0 * shadow.blur.px())
-                        }
-                        // (an SVG filter's region: a tenth of the box around it, if it says nothing else)
-                        StyloFilter::Url(_) => {
-                            let overflow = node.scrollable_overflow();
-                            overflow.width().max(overflow.height())
-                        }
-                        _ => 0.0,
-                    };
+                around += match filter {
+                    StyloFilter::Blur(radius) => scale * 3.0 * f64::from(radius.px()),
+                    StyloFilter::DropShadow(shadow) => {
+                        let offset = shadow.horizontal.px().abs().max(shadow.vertical.px().abs());
+                        scale * f64::from(offset + 3.0 * shadow.blur.px())
+                    }
+                    StyloFilter::Url(_) => Self::ANY,
+                    _ => 0.0,
+                };
             }
-            let mut ink = 0.0_f32;
             for shadow in effects.box_shadow.0.iter().filter(|s| !s.inset) {
                 let offset = shadow.base.horizontal.px().abs().max(shadow.base.vertical.px().abs());
                 ink = ink.max(offset + shadow.spread.px().max(0.0) + 1.5 * shadow.base.blur.px());
@@ -188,16 +218,26 @@ fn ink_reach(dom: &BaseDocument, root: NodeId, scale: f64) -> f64 {
                 ink = ink.max(shadow.horizontal.px().abs().max(shadow.vertical.px().abs()) + 1.5 * shadow.blur.px());
             }
             let outline = styles.get_outline();
-            let outline_reach = outline.outline_width.0.to_f32_px() + outline.outline_offset.to_f32_px().max(0.0);
-            *reach = reach.max(around + scale * f64::from(ink.max(outline_reach)));
+            let drawn = match outline.outline_style {
+                OutlineStyle::Auto => false,
+                OutlineStyle::BorderStyle(style) => !matches!(style, BorderStyle::None | BorderStyle::Hidden),
+            };
+            if drawn {
+                ink = ink.max(outline.outline_width.0.to_f32_px() + outline.outline_offset.to_f32_px().max(0.0));
+            }
         }
+        let mut reach = around + scale * f64::from(ink);
         for child in node.children.iter().copied().chain(node.before()).chain(node.after()) {
-            visit(dom, child, scale, around, reach);
+            reach = reach.max(self.visit(dom, child, scale, around));
         }
+        // (not a number, or past all bounds: as if nothing could be told)
+        let reach = if reach <= Self::ANY { reach } else { Self::ANY };
+        if reach > 0.0 {
+            self.most = self.most.max(reach as f32);
+        }
+        self.of.insert(id, reach as f32);
+        reach
     }
-    let mut reach = 0.0;
-    visit(dom, root, scale, 0.0, &mut reach);
-    if reach.is_finite() { reach } else { f64::from(f32::MAX) }
 }
 
 impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
@@ -237,7 +277,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             draw_text_context: RefCell::new(DrawTextContext::default()),
             selection_ranges,
             custom_widget_scenes,
-            ink_reach: root_element_id.map_or(0.0, |root| ink_reach(dom, root, scale)),
+            ink_reach: root_element_id.map_or_else(InkReach::default, |root| InkReach::new(dom, root, scale)),
         }
     }
 
@@ -603,7 +643,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // known-future (wave 6): a box is not all that is seen of an element: a shadow, an outline or a filter (its own or one
         // around it) brings in what is `ink_reach` away.
         let adopts_oof = node.adopts_oof.get();
-        let reach = self.ink_reach;
+        let reach = self.ink_reach.get(node_id);
         if !adopts_oof
             && (!recording && (screen_bbox.x1 + reach < clip_rect.x0)
                 || !recording && screen_bbox.x0 - reach > clip_rect.x1

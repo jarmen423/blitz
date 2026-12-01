@@ -337,6 +337,8 @@ impl BaseDocument {
             shell_provider: self.shell_provider.clone(),
             abort_signal: self.abort_signal.clone(),
             import_depth: 0,
+            place: crate::net::RulePlace::next(),
+            imports: Default::default(),
         }
     }
 
@@ -522,6 +524,7 @@ impl BaseDocument {
                 &self.shell_provider,
                 &guard,
                 self.abort_signal.as_ref(),
+                crate::net::RulePlace::next(),
             );
         }
         let (change_kind, ancestors) = match &list {

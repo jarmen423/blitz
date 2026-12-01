@@ -310,6 +310,8 @@ pub struct BaseDocument {
     pub(crate) nodes_to_id: HashMap<String, SmallVec<[NodeId; 1]>>,
     /// Map of `<style>` and `<link>` node IDs to their associated stylesheet
     pub(crate) nodes_to_stylesheet: BTreeMap<NodeId, DocumentStyleSheet>,
+    /// known-future (wave 6): where a `<link>`'s sheet comes among the others, from when it was asked for
+    pub(crate) sheet_places: std::collections::HashMap<NodeId, crate::net::RulePlace>,
     /// Incremented whenever `nodes_to_stylesheet` changes (a stylesheet is
     /// added, replaced or removed), so that CSSOM wrappers can detect that
     /// their cached rule data is stale.
@@ -537,6 +539,7 @@ impl BaseDocument {
             devtool_settings: DevtoolSettings::default(),
             url: base_url,
             nodes_to_stylesheet: BTreeMap::new(),
+            sheet_places: Default::default(),
             stylesheet_generation: 0,
             font_ctx,
             #[cfg(feature = "parallel-construct")]
@@ -1225,6 +1228,8 @@ impl BaseDocument {
                     if href == href_to_reload
                         && let Some(resolved_href) = self.resolve_url(href)
                     {
+                        let place = crate::net::RulePlace::next();
+                        self.sheet_places.insert(node_id, place);
                         self.net_provider.fetch(
                             self.id(),
                             self.build_request(resolved_href.clone()),
@@ -1234,6 +1239,7 @@ impl BaseDocument {
                                 Some(node_id),
                                 self.shell_provider.clone(),
                                 StylesheetHandler {
+                                    place,
                                     source_url: resolved_href,
                                     guard: self.guard.clone(),
                                     net_provider: self.net_provider.clone(),
@@ -1300,6 +1306,8 @@ impl BaseDocument {
                 shell_provider: self.shell_provider.clone(),
                 abort_signal: self.abort_signal.clone(),
                 import_depth: 0,
+                place: crate::net::RulePlace::next(),
+                imports: Default::default(),
             }),
             None,
             QuirksMode::NoQuirks,
@@ -1323,6 +1331,9 @@ impl BaseDocument {
             self.stylist.remove_stylesheet(old, &self.guard.read())
         }
 
+        // known-future (wave 6): a `<link>`'s sheet has had its place since it was asked for; any other's is here
+        let place = self.sheet_places.get(&node_id).copied().unwrap_or_else(crate::net::RulePlace::next);
+
         // Fetch @font-face fonts
         crate::net::fetch_font_face(
             self.tx.clone(),
@@ -1333,6 +1344,7 @@ impl BaseDocument {
             &self.shell_provider,
             &self.guard.read(),
             self.abort_signal.as_ref(),
+            place,
         );
 
         // Store data on element
@@ -3007,7 +3019,7 @@ impl AsMut<BaseDocument> for BaseDocument {
 /// known-future (wave 6): the fonts among `batch` in the order of their `@font-face` rules
 /// ([`crate::net::FontFaceOverrides::order`]), in the places the fonts have; every other message where it is
 fn put_fonts_in_rule_order(batch: &mut [DocumentEvent]) {
-    fn order(msg: &DocumentEvent) -> Option<u32> {
+    fn order(msg: &DocumentEvent) -> Option<u128> {
         match msg {
             DocumentEvent::ResourceLoad(ResourceLoadResponse { result: Ok(Resource::Font(_, o)), .. }) => Some(o.order.unwrap_or(0)),
             _ => None,
@@ -3924,7 +3936,7 @@ fn chrome_generics_from_env() -> bool {
 mod font_order_tests {
     use super::*;
 
-    fn font(order: Option<u32>, id: usize) -> DocumentEvent {
+    fn font(order: Option<u128>, id: usize) -> DocumentEvent {
         let o = crate::net::FontFaceOverrides { order, ..Default::default() };
         DocumentEvent::ResourceLoad(ResourceLoadResponse {
             request_id: id,
