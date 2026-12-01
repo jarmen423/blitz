@@ -310,7 +310,8 @@ pub struct BaseDocument {
     pub(crate) nodes_to_id: HashMap<String, SmallVec<[NodeId; 1]>>,
     /// Map of `<style>` and `<link>` node IDs to their associated stylesheet
     pub(crate) nodes_to_stylesheet: BTreeMap<NodeId, DocumentStyleSheet>,
-    /// known-future (wave 6): where a `<link>`'s sheet comes among the others, from when it was asked for
+    /// known-future (wave 6): where a `<style>`'s or `<link>`'s sheet comes among the others, from when the element
+    /// was put in the document
     pub(crate) sheet_places: std::collections::HashMap<NodeId, crate::net::RulePlace>,
     /// Incremented whenever `nodes_to_stylesheet` changes (a stylesheet is
     /// added, replaced or removed), so that CSSOM wrappers can detect that
@@ -1228,8 +1229,7 @@ impl BaseDocument {
                     if href == href_to_reload
                         && let Some(resolved_href) = self.resolve_url(href)
                     {
-                        let place = crate::net::RulePlace::next();
-                        self.sheet_places.insert(node_id, place);
+                        let place = sheet_place(&mut self.sheet_places, node_id);
                         self.net_provider.fetch(
                             self.id(),
                             self.build_request(resolved_href.clone()),
@@ -1256,7 +1256,8 @@ impl BaseDocument {
     pub fn process_style_element(&mut self, target_id: NodeId) {
         let css = self.nodes[target_id].text_content();
         let css = html_escape::decode_html_entities(&css);
-        let sheet = self.make_stylesheet(&css, Origin::Author);
+        let place = sheet_place(&mut self.sheet_places, target_id);
+        let sheet = self.make_stylesheet_at(&css, Origin::Author, place);
         self.add_stylesheet_for_node(sheet, target_id);
     }
 
@@ -1293,6 +1294,10 @@ impl BaseDocument {
     }
 
     pub fn make_stylesheet(&self, css: impl AsRef<str>, origin: Origin) -> DocumentStyleSheet {
+        self.make_stylesheet_at(css, origin, crate::net::RulePlace::next())
+    }
+
+    fn make_stylesheet_at(&self, css: impl AsRef<str>, origin: Origin, place: crate::net::RulePlace) -> DocumentStyleSheet {
         let data = Stylesheet::from_str(
             css.as_ref(),
             self.url.url_extra_data(),
@@ -1306,7 +1311,7 @@ impl BaseDocument {
                 shell_provider: self.shell_provider.clone(),
                 abort_signal: self.abort_signal.clone(),
                 import_depth: 0,
-                place: crate::net::RulePlace::next(),
+                place,
                 imports: Default::default(),
             }),
             None,
@@ -1319,7 +1324,8 @@ impl BaseDocument {
 
     pub fn upsert_stylesheet_for_node(&mut self, node_id: NodeId) {
         let raw_styles = self.nodes[node_id].text_content();
-        let sheet = self.make_stylesheet(raw_styles, Origin::Author);
+        let place = sheet_place(&mut self.sheet_places, node_id);
+        let sheet = self.make_stylesheet_at(raw_styles, Origin::Author, place);
         self.add_stylesheet_for_node(sheet, node_id);
     }
 
@@ -1331,8 +1337,7 @@ impl BaseDocument {
             self.stylist.remove_stylesheet(old, &self.guard.read())
         }
 
-        // known-future (wave 6): a `<link>`'s sheet has had its place since it was asked for; any other's is here
-        let place = self.sheet_places.get(&node_id).copied().unwrap_or_else(crate::net::RulePlace::next);
+        let place = *self.sheet_places.entry(node_id).or_insert_with(crate::net::RulePlace::next);
 
         // Fetch @font-face fonts
         crate::net::fetch_font_face(
@@ -1370,7 +1375,9 @@ impl BaseDocument {
         }
     }
 
-    pub fn handle_messages(&mut self) {
+    /// (known-future, wave 6: was there anything to handle?)
+    pub fn handle_messages(&mut self) -> bool {
+        let mut any = false;
         // Remove event Reciever from the Document so that we can process events
         // without holding a borrow to the Document
         let rx = self.rx.take().unwrap();
@@ -1382,6 +1389,7 @@ impl BaseDocument {
             if batch.is_empty() {
                 break;
             }
+            any = true;
             put_fonts_in_rule_order(&mut batch);
             for msg in batch {
                 self.handle_message(msg);
@@ -1390,6 +1398,7 @@ impl BaseDocument {
 
         // Put Reciever back
         self.rx = Some(rx);
+        any
     }
 
     pub fn handle_message(&mut self, msg: DocumentEvent) {
@@ -1436,7 +1445,18 @@ impl BaseDocument {
                 let node_id = res.node_id.unwrap();
                 self.add_stylesheet_for_node(css, node_id);
             }
-            Resource::ImportedCss(import_rule, sheet) => {
+            Resource::ImportedCss(import_rule, sheet, place) => {
+                crate::net::fetch_font_face(
+                    self.tx.clone(),
+                    self.id,
+                    res.node_id,
+                    &sheet,
+                    &self.net_provider,
+                    &self.shell_provider,
+                    &self.guard.read(),
+                    self.abort_signal.as_ref(),
+                    place,
+                );
                 let mut guard = self.guard.write();
                 import_rule.write_with(&mut guard).stylesheet =
                     style::stylesheets::import_rule::ImportSheet::Sheet(sheet);
@@ -3014,6 +3034,16 @@ impl AsMut<BaseDocument> for BaseDocument {
     fn as_mut(&mut self) -> &mut BaseDocument {
         self
     }
+}
+
+/// known-future (wave 6): the place of the sheet of `node_id`, which is about to be read (anew, when it was before)
+pub(crate) fn sheet_place(
+    places: &mut std::collections::HashMap<NodeId, crate::net::RulePlace>,
+    node_id: NodeId,
+) -> crate::net::RulePlace {
+    let place = places.entry(node_id).or_insert_with(crate::net::RulePlace::next);
+    *place = place.again();
+    *place
 }
 
 /// known-future (wave 6): the fonts among `batch` in the order of their `@font-face` rules

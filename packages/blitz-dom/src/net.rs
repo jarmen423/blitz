@@ -70,9 +70,9 @@ pub struct FontFaceOverrides {
 
 /// known-future (wave 6): where the rules of a style sheet come among those of the others: by the order the sheets are
 /// named in (a `<style>` or a `<link>` when the parser comes to it, an `@import` inside its sheet), never by
-/// the order their files arrive in. As one number, from the top: the sheet's turn (32 bits), the `@import` in it and those
-/// inside that (12 bits each, three deep; a sheet's own rules come after all it imports), the rule (20 bits), and the
-/// number of rules read so far (32 bits: of two rules in one place the one read last).
+/// the order their files arrive in. As one number, from the top: the sheet's turn (28 bits), how often that sheet
+/// was read anew (8 bits), the `@import` in it and those inside that (9 bits each, six deep; a sheet's own rules come after
+/// all it imports), the rule (14 bits), and the number of rules read so far (24 bits: of two rules in one place the one read last).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RulePlace {
     place: u128,
@@ -80,17 +80,26 @@ pub struct RulePlace {
 }
 
 impl RulePlace {
-    const LEVELS: u32 = 3;
+    const LEVELS: u32 = 6;
+    const TURN: u32 = 100;
+    const AGAIN: u32 = 92;
+    const RULE: u32 = 24;
 
     /// The place of the next style sheet the document names
     pub fn next() -> Self {
         static SHEETS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let turn = SHEETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        RulePlace { place: u128::from(turn) << 88, depth: 0 }
+        RulePlace { place: u128::from(turn) << Self::TURN, depth: 0 }
+    }
+
+    /// The place of the same sheet, read anew: what it says now comes after what it said before
+    pub fn again(self) -> Self {
+        let full = self.place >> Self::AGAIN & 0xFF == 0xFF;
+        RulePlace { place: if full { self.place } else { self.place + (1 << Self::AGAIN) }, depth: self.depth }
     }
 
     fn level(depth: u32, n: u128) -> u128 {
-        n << (52 + 12 * (Self::LEVELS - 1 - depth))
+        n << (Self::RULE + 14 + 9 * (Self::LEVELS - 1 - depth))
     }
 
     /// The place of the `n`th sheet this one imports
@@ -98,17 +107,17 @@ impl RulePlace {
         if self.depth >= Self::LEVELS {
             return self;
         }
-        RulePlace { place: self.place | Self::level(self.depth, u128::from(n.min(0xFFE))), depth: self.depth + 1 }
+        RulePlace { place: self.place | Self::level(self.depth, u128::from(n.min(0x1FE))), depth: self.depth + 1 }
     }
 
     /// The place of the `n`th of this sheet's own rules
     fn rule(self, n: usize) -> u128 {
         let mut place = self.place;
         for depth in self.depth..Self::LEVELS {
-            place |= Self::level(depth, 0xFFF);
+            place |= Self::level(depth, 0x1FF);
         }
         let read = FONT_FACE_RULES_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        place | ((n.min(0xF_FFFF) as u128) << 32) | u128::from(read)
+        place | ((n.min(0x3FFF) as u128) << Self::RULE) | u128::from(read & 0xFF_FFFF)
     }
 }
 
@@ -123,7 +132,7 @@ pub enum Resource {
     Svg(ImageType, crate::node::SvgImageData),
     Css(DocumentStyleSheet),
     /// Stylesheet loaded for an `@import` rule, to be attached to the rule on the document thread
-    ImportedCss(ServoArc<Locked<ImportRule>>, ServoArc<Stylesheet>),
+    ImportedCss(ServoArc<Locked<ImportRule>>, ServoArc<Stylesheet>, RulePlace),
     Font(Bytes, FontFaceOverrides),
     /// HTML fetched for an `<iframe>` element's `src`
     DocumentSrc(String),
@@ -318,7 +327,6 @@ impl ServoStylesheetLoader for StylesheetLoader {
                     lock: lock.clone(),
                     media,
                     import_rule: import.clone(),
-                    net_provider: self.net_provider.clone(),
                 },
             ),
         );
@@ -333,7 +341,6 @@ struct NestedStylesheetHandler {
     url: ServoArc<Url>,
     media: ServoArc<Locked<MediaList>>,
     import_rule: ServoArc<Locked<ImportRule>>,
-    net_provider: Arc<dyn NetProvider>,
 }
 
 impl NetHandler for ResourceHandler<NestedStylesheetHandler> {
@@ -354,21 +361,11 @@ impl NetHandler for ResourceHandler<NestedStylesheetHandler> {
             QuirksMode::NoQuirks,
         ));
 
-        // Fetch @font-face fonts
-        fetch_font_face(
-            self.tx.clone(),
-            self.doc_id,
-            self.node_id,
-            &sheet,
-            &self.data.net_provider,
-            &self.shell_provider,
-            &self.data.lock.read(),
-            self.data.loader.abort_signal.as_ref(),
-            self.data.loader.place,
-        );
-
+        // known-future (wave 6): the sheet's fonts are asked for where it is put in (`load_resource`), by the thread that owns
+        // the document. The lock is no lock that waits: a thread reading under it while the document writes is a panic.
         let import_rule = self.data.import_rule.clone();
-        self.respond(resolved_url, Ok(Resource::ImportedCss(import_rule, sheet)))
+        let place = self.data.loader.place;
+        self.respond(resolved_url, Ok(Resource::ImportedCss(import_rule, sheet, place)))
     }
 }
 
@@ -763,11 +760,17 @@ mod rule_place_tests {
         let second = a.import(1).rule(0);
         let nested = a.import(0).import(3).rule(7);
         let first = a.import(0).rule(0);
-        let deep = a.import(0).import(3).import(1).import(9).import(4).rule(0);
+        let deep = a.import(0).import(3).import(1).import(9).import(4).import(2).import(7).import(8).rule(0);
         assert!(deep < nested && nested < first && first < second && second < own && own < last);
         assert!(a.rule(1) < a.rule(2) && a.rule(2) < a.rule(2));
         assert!(a.rule(usize::MAX) < b.import(0).rule(0));
         assert!(a.import(u32::MAX).rule(0) < a.rule(0));
+        assert!(a.rule(9) < a.again().import(0).rule(0) && a.again().rule(9) < b.import(0).rule(0));
+        let mut often = a;
+        for _ in 0..5000 {
+            often = often.again();
+        }
+        assert!(often.rule(9) < b.import(0).rule(0) && often.depth == 0);
     }
 }
 

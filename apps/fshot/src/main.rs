@@ -896,9 +896,9 @@ fn load_html(html: &str, url: String, input: &str, vw: u32, vh: u32, font_ctx: O
     loop {
         let idle = || net.is_empty() && guard.pending.load(Ordering::SeqCst) == 0;
         let was_idle = idle();
-        document.as_mut().handle_messages();
-        // (idle before and after: what was handled asked for nothing more)
-        if was_idle && idle() && !document.as_ref().has_pending_critical_resources() {
+        let any = document.as_mut().handle_messages();
+        // (idle and nothing to handle: what was handled may have asked for more, which may be there already)
+        if was_idle && !any && idle() && !document.as_ref().has_pending_critical_resources() {
             break;
         }
         if t0.elapsed().as_secs() > 30 {

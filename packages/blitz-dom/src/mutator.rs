@@ -4,7 +4,7 @@ use blitz_traits::devtools::{
 };
 use blitz_traits::node_id::NodeId;
 use markup5ever::LocalName;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::mem;
 use std::ops::{Deref, DerefMut, Range};
 
@@ -70,7 +70,8 @@ pub struct DocumentMutator<'doc> {
 
     // Tracked nodes for deferred processing when mutations have completed
     title_node: Option<NodeId>,
-    style_nodes: HashSet<NodeId>,
+    // (known-future, wave 6: in an order of their own, not in a hash's)
+    style_nodes: BTreeSet<NodeId>,
     form_nodes: HashSet<NodeId>,
 
     /// Whether an element/attribute that affect animation status has been seen
@@ -104,7 +105,7 @@ impl DocumentMutator<'_> {
             doc,
             eager_op_queue: Vec::new(),
             title_node: None,
-            style_nodes: HashSet::new(),
+            style_nodes: BTreeSet::new(),
             form_nodes: HashSet::new(),
             recompute_is_animating: false,
             mutations_occurred: false,
@@ -1141,7 +1142,7 @@ impl<'doc> DocumentMutator<'doc> {
         }
 
         // Add/Update inline stylesheets (<style> elements)
-        for id in self.style_nodes.drain() {
+        for id in mem::take(&mut self.style_nodes) {
             self.doc.process_style_element(id);
         }
 
@@ -1202,6 +1203,12 @@ impl<'doc> DocumentMutator<'doc> {
             // If the node has an "id" attribute, store it in the ID map.
             if let Some(id_attr) = node.attr(local_name!("id")).map(ToString::to_string) {
                 doc.add_to_id_map(&id_attr, node_id);
+            }
+
+            // known-future (wave 6): a sheet's place among the others is where its element is, whenever it is read
+            let data = &doc.nodes[node_id].data;
+            if data.is_element_with_tag_name(&local_name!("style")) || data.is_element_with_tag_name(&local_name!("link")) {
+                doc.sheet_places.entry(node_id).or_insert_with(crate::net::RulePlace::next);
             }
 
             let node = &mut doc.nodes[node_id];
@@ -1289,6 +1296,8 @@ impl<'doc> DocumentMutator<'doc> {
                 doc.remove_from_id_map(&id_attr, node_id);
             }
 
+            doc.sheet_places.remove(&node_id);
+
             let node = &mut doc.nodes[node_id];
             let NodeData::Element(ref mut element) = node.data else {
                 return;
@@ -1374,8 +1383,7 @@ impl<'doc> DocumentMutator<'doc> {
         let Some(url) = self.doc.url.resolve_relative(href) else {
             return;
         };
-        let place = crate::net::RulePlace::next();
-        self.doc.sheet_places.insert(node.id, place);
+        let place = crate::document::sheet_place(&mut self.doc.sheet_places, target_id);
         let handler = ResourceHandler::new(
             self.doc.tx.clone(),
             self.doc.id(),
