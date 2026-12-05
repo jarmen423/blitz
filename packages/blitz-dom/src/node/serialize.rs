@@ -127,6 +127,38 @@ fn resolve_vars(value: &str, node: &Node, depth: u8) -> String {
     out
 }
 
+/// Format a Stylo `FontFamilyList` as a CSS `font-family` value that `svgtypes::parse_font_families`
+/// accepts (single-quoted named families and standard SVG generic family keywords).
+fn svg_font_family_css(families: &style::values::computed::font::FontFamilyList) -> String {
+    use style::values::computed::font::{GenericFontFamily, SingleFontFamily};
+    let mut out = String::new();
+    for (i, family) in families.list.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match family {
+            SingleFontFamily::FamilyName(name) => {
+                let s = name.name.as_str();
+                let quote = if s.contains('\'') { '"' } else { '\'' };
+                out.push(quote);
+                out.push_str(s);
+                out.push(quote);
+            }
+            SingleFontFamily::Generic(generic) => {
+                let kw = match generic {
+                    GenericFontFamily::Serif | GenericFontFamily::None => "serif",
+                    GenericFontFamily::SansSerif | GenericFontFamily::SystemUi => "sans-serif",
+                    GenericFontFamily::Monospace => "monospace",
+                    GenericFontFamily::Cursive => "cursive",
+                    GenericFontFamily::Fantasy => "fantasy",
+                };
+                out.push_str(kw);
+            }
+        }
+    }
+    out
+}
+
 /// known-future (outside round 4): the SVG painting properties a stylesheet gives an element of an inline `<svg>` that it
 /// does not set by its own attribute or style attribute, as declarations for usvg, which reads only this source. Chrome
 /// applies them: hf-ex-decision-tree hides its connectors with `.connector{stroke-dasharray:1000;stroke-dashoffset:1000}`,
@@ -138,6 +170,10 @@ fn resolve_vars(value: &str, node: &Node, depth: u8) -> String {
 /// (`#m{mask-type:alpha}`), or the one `mask_type` gives it (the `mask-mode` of the CSS mask layer that names it,
 /// which overrides the mask's own), and the `clip-rule` of a shape. Both are declared last, so they are what usvg
 /// reads whatever the element's attribute says.
+///
+/// (nov21 regression fix) Also forwards computed typography (`font-family`, `font-size`, `font-weight`, `font-style`,
+/// `letter-spacing`, `word-spacing`) so stylesheet rules (including CSS `font:` shorthand) and HTML-inherited font
+/// styles reach `<text>` / `<tspan>` inside inline `<svg>`.
 fn svg_rule_paint(
     node: &Node,
     el: &crate::node::ElementData,
@@ -145,8 +181,10 @@ fn svg_rule_paint(
     current_color: Option<&str>,
     mask_type: Option<&'static str>,
 ) -> String {
+    use std::fmt::Write;
     use style::computed_values::mask_type::T as MaskType;
-    use style::values::computed::{SVGLength, SVGPaint, SVGStrokeDashArray, SVGWidth};
+    use style::values::computed::font::FontStyle;
+    use style::values::computed::{Length, SVGLength, SVGPaint, SVGStrokeDashArray, SVGWidth};
     let Some(st) = node.primary_styles() else {
         return String::new();
     };
@@ -188,6 +226,114 @@ fn svg_rule_paint(
         out.push(':');
         out.push_str(&value);
         out.push(';');
+    }
+
+    // Typography properties for SVG text (`usvg` does not see document stylesheets or the CSS
+    // `font:` shorthand, and its standalone defaults are 12px "Times New Roman" rather than the
+    // HTML document's computed font inherited by inline `<svg>`).
+    let own_font = st.get_font();
+    let parent_font = parent.as_ref().map(|p| p.get_font());
+
+    let font_family = svg_font_family_css(&own_font.font_family.families);
+    let font_family_set_here = match parent_font {
+        Some(pf) => svg_font_family_css(&pf.font_family.families) != font_family,
+        None => !font_family.is_empty(),
+    };
+    if (font_family_set_here || has_attr("font-family"))
+        && !in_inline("font-family")
+        && !font_family.is_empty()
+    {
+        out.push_str("font-family:");
+        out.push_str(&font_family);
+        out.push(';');
+    }
+
+    let font_size = own_font.font_size.used_size.0.px();
+    let font_size_set_here = match parent_font {
+        Some(pf) => (pf.font_size.used_size.0.px() - font_size).abs() > 1e-4,
+        // Compare against usvg's Options::default().font_size (12.0) at the <svg> root so
+        // inline <svg> inherits HTML's 16px medium (or any ancestor size), matching Chrome.
+        None => (font_size - 12.0).abs() > 1e-4,
+    };
+    if (font_size_set_here || has_attr("font-size"))
+        && !in_inline("font-size")
+        && font_size.is_finite()
+        && font_size > 0.0
+    {
+        let _ = write!(out, "font-size:{font_size}px;");
+    }
+
+    // usvg parses font-weight only as integer hundreds 100..=900 (or normal/bold).
+    let svg_weight = |w: f32| ((w / 100.0).round() as i32 * 100).clamp(100, 900);
+    let font_weight = svg_weight(own_font.font_weight.value());
+    let font_weight_set_here = match parent_font {
+        Some(pf) => svg_weight(pf.font_weight.value()) != font_weight,
+        None => font_weight != 400,
+    };
+    if (font_weight_set_here || has_attr("font-weight")) && !in_inline("font-weight") {
+        let _ = write!(out, "font-weight:{font_weight};");
+    }
+
+    // usvg parses font-style only as normal | italic | oblique (not `oblique <angle>`).
+    let svg_style = |s: FontStyle| {
+        if s == FontStyle::NORMAL {
+            "normal"
+        } else if s == FontStyle::ITALIC {
+            "italic"
+        } else {
+            "oblique"
+        }
+    };
+    let font_style = svg_style(own_font.font_style);
+    let font_style_set_here = match parent_font {
+        Some(pf) => svg_style(pf.font_style) != font_style,
+        None => font_style != "normal",
+    };
+    if (font_style_set_here || has_attr("font-style")) && !in_inline("font-style") {
+        out.push_str("font-style:");
+        out.push_str(font_style);
+        out.push(';');
+    }
+
+    let own_text = st.get_inherited_text();
+    let parent_text = parent.as_ref().map(|p| p.get_inherited_text());
+    let own_fs_len = Length::new(font_size);
+
+    let letter_spacing = own_text.letter_spacing.0.resolve(own_fs_len).px();
+    let letter_spacing_set_here = match (parent_text, parent_font) {
+        (Some(pt), Some(pf)) => {
+            let p_ls = pt
+                .letter_spacing
+                .0
+                .resolve(Length::new(pf.font_size.used_size.0.px()))
+                .px();
+            (p_ls - letter_spacing).abs() > 1e-4
+        }
+        _ => letter_spacing.abs() > 1e-4,
+    };
+    if (letter_spacing_set_here || has_attr("letter-spacing"))
+        && !in_inline("letter-spacing")
+        && letter_spacing.is_finite()
+    {
+        let _ = write!(out, "letter-spacing:{letter_spacing}px;");
+    }
+
+    let word_spacing = own_text.word_spacing.resolve(own_fs_len).px();
+    let word_spacing_set_here = match (parent_text, parent_font) {
+        (Some(pt), Some(pf)) => {
+            let p_ws = pt
+                .word_spacing
+                .resolve(Length::new(pf.font_size.used_size.0.px()))
+                .px();
+            (p_ws - word_spacing).abs() > 1e-4
+        }
+        _ => word_spacing.abs() > 1e-4,
+    };
+    if (word_spacing_set_here || has_attr("word-spacing"))
+        && !in_inline("word-spacing")
+        && word_spacing.is_finite()
+    {
+        let _ = write!(out, "word-spacing:{word_spacing}px;");
     }
 
     // `clip-rule` is inherited like the properties above, and unlike them it is written where the element's own

@@ -673,7 +673,7 @@ impl ElementCx<'_, '_> {
 
         let BackgroundRepeat(repeat_x, repeat_y) = layer.repeat;
 
-        let x = gradient_axis_tiling(
+        let mut x = gradient_axis_tiling(
             *repeat_x,
             origin_rect.x0,
             origin_rect.width(),
@@ -682,7 +682,7 @@ impl ElementCx<'_, '_> {
             bg_pos.x,
             bg_size.width,
         );
-        let y = gradient_axis_tiling(
+        let mut y = gradient_axis_tiling(
             *repeat_y,
             origin_rect.y0,
             origin_rect.height(),
@@ -692,8 +692,7 @@ impl ElementCx<'_, '_> {
             bg_size.height,
         );
 
-        // FIXME: https://wpt.live/css/css-backgrounds/background-size/background-size-near-zero-gradient.html
-        if x.count as u64 * y.count as u64 > 500 {
+        if x.count == 0 || y.count == 0 {
             return;
         }
 
@@ -701,13 +700,30 @@ impl ElementCx<'_, '_> {
         let bounding_box = self.frame.border_box.bounding_box();
         let current_color = self.style.clone_color();
 
-        let (gradient, gradient_transform) = to_peniko_gradient(
+        let (mut gradient, gradient_transform) = to_peniko_gradient(
             gradient,
             tile_rect,
             bounding_box,
             self.scale,
             &current_color,
         );
+
+        let mut fill_rect = tile_rect;
+        collapse_axis_aligned_linear_gradient(
+            &mut gradient,
+            gradient_transform,
+            *repeat_x,
+            *repeat_y,
+            &mut x,
+            &mut y,
+            &mut fill_rect,
+        );
+
+        // FIXME: https://wpt.live/css/css-backgrounds/background-size/background-size-near-zero-gradient.html
+        if x.count as u64 * y.count as u64 > 10_000 {
+            return;
+        }
+
         let brush = anyrender::Paint::Gradient(&gradient);
 
         // Tiles are placed in the element's own space (before its transform), so that a scaled or
@@ -724,11 +740,51 @@ impl ElementCx<'_, '_> {
                     transform,
                     brush.clone(),
                     gradient_transform,
-                    &tile_rect,
+                    &fill_rect,
                     AntiAliasing::Enabled,
                 );
             }
         }
+    }
+}
+
+/// known-future: collapse the constant axis of an axis-aligned linear gradient when it repeats
+/// continuously along that axis (`Repeat`/`Round`), turning O(Nx * Ny) tiled fills (such as a
+/// ruled-paper CSS grid: two 40px linear-gradients on a 1500x820 box = 798 tiles each, which
+/// tripped the tile guard and drew nothing) into O(Nx) or O(Ny) full-span strips.
+fn collapse_axis_aligned_linear_gradient(
+    gradient: &mut peniko::Gradient,
+    gradient_transform: Option<kurbo::Affine>,
+    repeat_x: BackgroundRepeatKeyword,
+    repeat_y: BackgroundRepeatKeyword,
+    x: &mut AxisTiling,
+    y: &mut AxisTiling,
+    fill_rect: &mut Rect,
+) {
+    use BackgroundRepeatKeyword::{Repeat, Round};
+
+    if gradient_transform.is_some() {
+        return;
+    }
+    let peniko::GradientKind::Linear(ref mut line) = gradient.kind else {
+        return;
+    };
+    let dx = (line.end.x - line.start.x).abs();
+    let dy = (line.end.y - line.start.y).abs();
+    let len = dx.hypot(dy);
+    if len <= 0.0 {
+        return;
+    }
+    // 1e-6 tolerance absorbs f32 degree-to-radian rounding on 0/90/180/270deg angles (~4.4e-8)
+    // without snapping visibly angled gradients (even 0.001deg has sin ≈ 1.75e-5).
+    if dx <= len * 1e-6 && matches!(repeat_x, Repeat | Round) && x.count > 1 {
+        line.end.x = line.start.x;
+        fill_rect.x1 = x.count as f64 * x.stride;
+        x.count = 1;
+    } else if dy <= len * 1e-6 && matches!(repeat_y, Repeat | Round) && y.count > 1 {
+        line.end.y = line.start.y;
+        fill_rect.y1 = y.count as f64 * y.stride;
+        y.count = 1;
     }
 }
 
@@ -1075,5 +1131,99 @@ fn extend(offset: f64, length: f64) -> f64 {
         length - extend_length
     } else {
         -extend_length
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ruled_paper_linear_gradients_collapse_constant_axis() {
+        // 1500x820 box with 40x40px repeating linear-gradients (38 * 21 = 798 tiles before collapse).
+        let mut x = gradient_axis_tiling(BackgroundRepeatKeyword::Repeat, 0.0, 1500.0, 0.0, 1500.0, 0.0, 40.0);
+        let mut y = gradient_axis_tiling(BackgroundRepeatKeyword::Repeat, 0.0, 820.0, 0.0, 820.0, 0.0, 40.0);
+        assert_eq!(x.count, 38);
+        assert_eq!(y.count, 21);
+
+        // Vertical gradient (horizontal grid lines): constant along X -> collapses to 21 full-width strips.
+        let mut grad_h = peniko::Gradient::new_linear((20.0, 0.0), (20.0, 40.0));
+        let mut rect_h = Rect::new(0.0, 0.0, x.rect_len, y.rect_len);
+        collapse_axis_aligned_linear_gradient(
+            &mut grad_h,
+            None,
+            BackgroundRepeatKeyword::Repeat,
+            BackgroundRepeatKeyword::Repeat,
+            &mut x,
+            &mut y,
+            &mut rect_h,
+        );
+        assert_eq!(x.count, 1);
+        assert_eq!(y.count, 21);
+        assert!((rect_h.width() - 38.0 * 40.0).abs() < 1e-6);
+        assert!((rect_h.height() - 40.0).abs() < 1e-6);
+
+        // Horizontal gradient (90deg vertical grid lines, including f32 radian rounding error):
+        // constant along Y -> collapses to 38 full-height strips.
+        let mut x2 = gradient_axis_tiling(BackgroundRepeatKeyword::Repeat, 0.0, 1500.0, 0.0, 1500.0, 0.0, 40.0);
+        let mut y2 = gradient_axis_tiling(BackgroundRepeatKeyword::Repeat, 0.0, 820.0, 0.0, 820.0, 0.0, 40.0);
+        let a90 = -(90.0_f32.to_radians() as f64) + std::f64::consts::PI;
+        let v = Vec2::new(a90.sin(), a90.cos()) * 20.0;
+        let c = Point::new(20.0, 20.0);
+        let mut grad_v = peniko::Gradient::new_linear(c - v, c + v);
+        let mut rect_v = Rect::new(0.0, 0.0, x2.rect_len, y2.rect_len);
+        collapse_axis_aligned_linear_gradient(
+            &mut grad_v,
+            None,
+            BackgroundRepeatKeyword::Repeat,
+            BackgroundRepeatKeyword::Repeat,
+            &mut x2,
+            &mut y2,
+            &mut rect_v,
+        );
+        assert_eq!(x2.count, 38);
+        assert_eq!(y2.count, 1);
+        assert!((rect_v.width() - 40.0).abs() < 1e-6);
+        assert!((rect_v.height() - 21.0 * 40.0).abs() < 1e-6);
+        if let peniko::GradientKind::Linear(line) = grad_v.kind {
+            assert_eq!(line.start.y, line.end.y);
+        } else {
+            panic!("expected linear gradient");
+        }
+    }
+
+    #[test]
+    fn diagonal_and_space_repeat_do_not_collapse() {
+        let mut x = gradient_axis_tiling(BackgroundRepeatKeyword::Repeat, 0.0, 400.0, 0.0, 400.0, 0.0, 40.0);
+        let mut y = gradient_axis_tiling(BackgroundRepeatKeyword::Repeat, 0.0, 400.0, 0.0, 400.0, 0.0, 40.0);
+        let mut diag = peniko::Gradient::new_linear((0.0, 0.0), (40.0, 40.0));
+        let mut rect = Rect::new(0.0, 0.0, x.rect_len, y.rect_len);
+        collapse_axis_aligned_linear_gradient(
+            &mut diag,
+            None,
+            BackgroundRepeatKeyword::Repeat,
+            BackgroundRepeatKeyword::Repeat,
+            &mut x,
+            &mut y,
+            &mut rect,
+        );
+        assert_eq!(x.count, 10);
+        assert_eq!(y.count, 10);
+
+        // `space` has gaps between tiles and must not collapse.
+        let mut xs = gradient_axis_tiling(BackgroundRepeatKeyword::Space, 0.0, 420.0, 0.0, 420.0, 0.0, 40.0);
+        let mut ys = gradient_axis_tiling(BackgroundRepeatKeyword::Repeat, 0.0, 400.0, 0.0, 400.0, 0.0, 40.0);
+        let mut vert = peniko::Gradient::new_linear((20.0, 0.0), (20.0, 40.0));
+        let mut rects = Rect::new(0.0, 0.0, xs.rect_len, ys.rect_len);
+        collapse_axis_aligned_linear_gradient(
+            &mut vert,
+            None,
+            BackgroundRepeatKeyword::Space,
+            BackgroundRepeatKeyword::Repeat,
+            &mut xs,
+            &mut ys,
+            &mut rects,
+        );
+        assert_eq!(xs.count, 10);
     }
 }

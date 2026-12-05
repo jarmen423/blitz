@@ -3999,3 +3999,95 @@ mod font_order_tests {
         assert_eq!(ids(&b), [1, 2]);
     }
 }
+
+#[cfg(all(test, feature = "svg"))]
+mod svg_text_rule_tests {
+    use super::*;
+    use crate::{Attribute, qual_name};
+    use blitz_traits::shell::ColorScheme;
+    use markup5ever::{QualName, ns};
+
+    #[test]
+    fn svg_source_forwards_stylesheet_font_and_spacing_rules() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(1500, 820, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let css = r#"
+            .tt { font: 700 40px 'Source Serif 4', serif; fill: #1B1815; letter-spacing: .04em; }
+            .sub { font: italic 600 24px 'Fraunces', serif; word-spacing: 4px; }
+        "#;
+        doc.add_user_agent_stylesheet(UserAgentStylesheet::parse(css));
+
+        let root_id = doc.root_node().id;
+        let attr = |local: &str, value: &str| Attribute {
+            name: QualName::new(None, ns!(), local.into()),
+            value: value.to_string(),
+        };
+        let svg_tag = |local: &str| QualName::new(None, ns!(svg), local.into());
+
+        let mut m = doc.mutate();
+        let html = m.create_element(qual_name!("html"), vec![]);
+        let body = m.create_element(qual_name!("body"), vec![]);
+        let svg = m.create_element(
+            svg_tag("svg"),
+            vec![
+                attr("viewBox", "0 0 1500 820"),
+                attr("width", "1500"),
+                attr("height", "820"),
+            ],
+        );
+        let t1 = m.create_element(
+            svg_tag("text"),
+            vec![attr("x", "60"), attr("y", "80"), attr("class", "tt")],
+        );
+        let t1_txt = m.create_text_node("NVIDIA MARKET VALUE");
+        let t2 = m.create_element(
+            svg_tag("text"),
+            vec![attr("x", "60"), attr("y", "140"), attr("class", "sub")],
+        );
+        let t2_txt = m.create_text_node("Closing values");
+        m.append_children(t1, &[t1_txt]);
+        m.append_children(t2, &[t2_txt]);
+        m.append_children(svg, &[t1, t2]);
+        m.append_children(body, &[svg]);
+        m.append_children(html, &[body]);
+        m.append_children(root_id, &[html]);
+        drop(m);
+
+        doc.resolve(0.0);
+
+        let src = doc.get_node(svg).unwrap().svg_source();
+        assert!(src.contains("font-family:&#x27;Source Serif 4&#x27;,serif;"), "got: {src}");
+        assert!(src.contains("font-size:40px;"), "got: {src}");
+        assert!(src.contains("font-weight:700;"), "got: {src}");
+        assert!(src.contains("letter-spacing:1.599") || src.contains("letter-spacing:1.6px;"), "got: {src}");
+        assert!(src.contains("font-family:&#x27;Fraunces&#x27;,serif;"), "got: {src}");
+        assert!(src.contains("font-style:italic;"), "got: {src}");
+        assert!(src.contains("font-weight:600;"), "got: {src}");
+        assert!(src.contains("word-spacing:4px;"), "got: {src}");
+
+        // Must parse cleanly in usvg with resolved text nodes (font_size 40 & 24, weight 700 & 600).
+        let parsed = crate::util::parse_svg_image(src.as_bytes(), None).expect("usvg parse");
+        let texts: Vec<&usvg::Text> = parsed
+            .tree
+            .root()
+            .children()
+            .iter()
+            .filter_map(|n| match n {
+                usvg::Node::Text(t) => Some(t.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 2, "expected 2 parsed SVG text nodes");
+        let s0 = &texts[0].chunks()[0].spans()[0];
+        assert!((s0.font_size().get() - 40.0).abs() < 1e-3);
+        assert_eq!(s0.font().weight(), 700);
+        assert!((s0.letter_spacing() - 1.6).abs() < 1e-3);
+        let s1 = &texts[1].chunks()[0].spans()[0];
+        assert!((s1.font_size().get() - 24.0).abs() < 1e-3);
+        assert_eq!(s1.font().weight(), 600);
+        assert_eq!(s1.font().style(), usvg::FontStyle::Italic);
+        assert!((s1.word_spacing() - 4.0).abs() < 1e-3);
+    }
+}
